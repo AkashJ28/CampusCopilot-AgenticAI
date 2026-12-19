@@ -1,6 +1,6 @@
 import React, { useState } from "react";
 import axios from "axios";
-import { useNavigate, Link } from "react-router-dom"; // Added Link
+import { useNavigate } from "react-router-dom";
 import { motion, AnimatePresence } from "framer-motion";
 import { Lock, Mail, ArrowRight, ShieldCheck, Orbit } from "lucide-react";
 
@@ -156,11 +156,8 @@ const LoginPage = () => {
           </form>
           
           <div className="pt-4 text-center space-y-4">
-            <p className="text-sm text-slate-500">
-              Don't have an account?{" "}
-              <Link to="/register" className={`text-${accentColor}-400 hover:underline transition-all`}>
-                Register here
-              </Link>
+            <p className="text-xs text-slate-500">
+              Demo access is restricted. Credentials are provided during interviews or upon request.
             </p>
             <p className="text-[10px] text-slate-700 uppercase tracking-widest">
               By signing in, you agree to the Campus Copilot terms of service.

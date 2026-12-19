@@ -33,16 +33,9 @@ def create_agent_executor():
     
     llm_cloud = AzureChatOpenAI(
         azure_deployment=config.AZURE_OPENAI_DEPLOYMENT_NAME,
-        openai_api_version="2024-02-01",
+        openai_api_version=config.AZURE_OPENAI_API_VERSION,
         temperature=0, 
         streaming=True
-    )
-
-    llm_local = ChatOpenAI(
-        base_url="http://localhost:11434/v1",
-        api_key="ollama", # Required but unused by vanilla ollama
-        model="qwen2.5-coder:7b",
-        temperature=0
     )
 
     # 2. Collect all available tools
@@ -82,8 +75,19 @@ def create_agent_executor():
     agent_cloud = create_tool_calling_agent(llm_cloud, tools, prompt)
     agent_executor_cloud = AgentExecutor(agent=agent_cloud, tools=tools, verbose=True)
 
-    agent_local = create_tool_calling_agent(llm_local, tools, prompt)
-    agent_executor_local = AgentExecutor(agent=agent_local, tools=tools, verbose=True)
+    agent_executor_local = None
+    if config.ENABLE_LOCAL_LLM:
+        llm_local = ChatOpenAI(
+            base_url=config.OLLAMA_BASE_URL,
+            api_key="ollama",  # Required but unused by vanilla ollama
+            model=config.OLLAMA_MODEL,
+            temperature=0,
+            timeout=config.LOCAL_LLM_TIMEOUT,
+        )
+        agent_local = create_tool_calling_agent(llm_local, tools, prompt)
+        agent_executor_local = AgentExecutor(agent=agent_local, tools=tools, verbose=True)
+        print("✅ AI Agent Executors (Local & Cloud) created successfully.")
+    else:
+        print("✅ AI Agent Executor (Cloud-Only) created successfully.")
 
-    print("✅ AI Agent Executors (Local & Cloud) created successfully.")
     return {"local": agent_executor_local, "cloud": agent_executor_cloud}

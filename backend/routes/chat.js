@@ -37,9 +37,11 @@ router.post("/", async (req, res) => {
     console.log("Payload:", JSON.stringify(agentPayload, null, 2));
 
     // Send request to AI agent
+    const aiAgentBaseUrl = process.env.AI_AGENT_URL.replace(/\/+$/, "");
     const aiAgentResponse = await axios.post(
-      `${process.env.AI_AGENT_URL}/ask`,
-      agentPayload
+      `${aiAgentBaseUrl}/ask`,
+      agentPayload,
+      { timeout: 60000 }
     );
 
     // Get reply

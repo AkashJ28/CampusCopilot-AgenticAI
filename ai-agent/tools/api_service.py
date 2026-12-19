@@ -9,9 +9,13 @@ def get_data(endpoint: str, params: dict = None) -> str:
     """
     try:
         full_url = f"{NODE_API_URL}{endpoint}"
+        headers = {}
+        if config.INTERNAL_API_SECRET:
+            headers["X-Internal-Key"] = config.INTERNAL_API_SECRET
+
         print(f"--- API Service: Calling GET {full_url} with params {params} ---")
         
-        response = requests.get(full_url, params=params)
+        response = requests.get(full_url, params=params, headers=headers, timeout=15)
         response.raise_for_status() # Raise an exception for bad status codes (4xx or 5xx)
         
         print(f"--- API Service: Call successful (Status {response.status_code}) ---")

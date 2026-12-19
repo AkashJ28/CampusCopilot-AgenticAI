@@ -1,4 +1,5 @@
 from core import agent_factory
+import config
 import uvicorn
 import time
 import json
@@ -110,7 +111,7 @@ def complexity_router(query_text: str):
 
 @app.post("/ask")
 async def ask_agent(query: Query):
-    if not executors:
+    if not executors or not executors.get("cloud"):
         return {"response": "Sorry, the AI Agent is not initialized. Please check the server logs."}
 
     print(f"AI Agent received question: '{query.query}' for user: {query.user_identity.get('userId')}")
@@ -127,7 +128,11 @@ async def ask_agent(query: Query):
     if query.user_identity.get('professorId'):
         user_context += f", professor_id: {query.user_identity.get('professorId')}"
 
-    tier, confidence = complexity_router(query.query)
+    if config.ENABLE_LOCAL_LLM and executors.get("local") is not None:
+        tier, confidence = complexity_router(query.query)
+    else:
+        _, confidence = complexity_router(query.query)
+        tier = "cloud"
     escalated = False
 
     def invoke_with_tier(target_tier):
@@ -343,6 +348,10 @@ async def ask_agent(query: Query):
 def read_root():
     return {"message": "Campus Copilot AI Agent is running."}
 
+@app.get("/health")
+def health_check():
+    return {"status": "ok", "local_llm_enabled": config.ENABLE_LOCAL_LLM}
+
 if __name__ == "__main__":
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+    uvicorn.run(app, host="0.0.0.0", port=config.PORT)
 

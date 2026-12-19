@@ -55,9 +55,10 @@ const ChangePasswordModal = ({ onClose }) => {
 
     try {
       const token = localStorage.getItem("token");
+      const API_URL = process.env.REACT_APP_API_URL || "http://localhost:3001";
 
       const response = await axios.post(
-        "http://localhost:3001/api/auth/change-password",
+        `${API_URL}/api/auth/change-password`,
         {
           oldPassword,
           newPassword,

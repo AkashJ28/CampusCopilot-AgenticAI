@@ -150,3 +150,9 @@ desktop.ini
 *.zip
 *.tar.gz
 *.rar
+
+# =================================================================
+# PERSONAL NOTES & HELPER GUIDES (keep local, do not push)
+# =================================================================
+INTERVIEW_QA.md
+PROJECT_GUIDE.md

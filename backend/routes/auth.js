@@ -11,6 +11,10 @@ const authMiddleware = require("../middleware/authMiddleware");
 // REGISTER NEW USER
 // =======================================================
 router.post("/register", async (req, res) => {
+  if (process.env.ALLOW_PUBLIC_REGISTER === "false") {
+    return res.status(403).json({ error: "Public registration is disabled." });
+  }
+
   const { email, password, name, department, role, entry_date } = req.body;
 
   // Basic validation

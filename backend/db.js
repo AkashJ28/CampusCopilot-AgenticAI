@@ -1,5 +1,7 @@
 require("dotenv").config();
 const { Pool } = require("pg");
+const logger = require("./utils/logger");
+const { sendCriticalAlert } = require("./services/notifier");
 
 function resolveSslConfig() {
   if (process.env.DB_SSL === "true") {
@@ -30,15 +32,25 @@ const pool = new Pool({
   ssl: resolveSslConfig(),
 });
 
+pool.on("error", (err) => {
+  logger.error("postgres_pool_error", { message: err.message });
+  sendCriticalAlert(
+    "postgres_pool_error",
+    "PostgreSQL Pool Error",
+    { message: err.message },
+    { remediable: false, runbookHint: "Check Neon/PostgreSQL connectivity and pool limits." }
+  ).catch(() => {});
+});
+
 pool.connect((err, client, release) => {
   if (err) {
-    return console.error("❌ DB connection error:", err.stack);
+    return logger.error("postgres_startup_connect_error", { message: err.message });
   }
-  console.log("✅ Connected to PostgreSQL!");
-  client.query("SELECT NOW()", (err, result) => {
+  logger.info("postgres_connected");
+  client.query("SELECT NOW()", (queryErr) => {
     release();
-    if (err) {
-      return console.error("Error running test query:", err.stack);
+    if (queryErr) {
+      return logger.error("postgres_startup_query_error", { message: queryErr.message });
     }
   });
 });

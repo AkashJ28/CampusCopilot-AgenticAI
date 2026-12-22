@@ -6,6 +6,8 @@ const bcrypt = require("bcryptjs");
 const jwt = require("jsonwebtoken");
 require("dotenv").config();
 const authMiddleware = require("../middleware/authMiddleware");
+const logger = require("../utils/logger");
+const { sendCriticalAlert } = require("../services/notifier");
 
 // =======================================================
 // REGISTER NEW USER
@@ -89,7 +91,17 @@ router.post("/register", async (req, res) => {
         .status(400)
         .json({ error: "An account with this email already exists." });
     }
-    console.error("Registration error:", err.message);
+    logger.error("auth_register_db_error", {
+      requestId: req.requestId,
+      route: req.originalUrl,
+      message: err.message,
+    });
+    sendCriticalAlert(
+      "auth_db_error",
+      "Auth Route Database Error",
+      { requestId: req.requestId, route: req.originalUrl, message: err.message },
+      { remediable: false }
+    ).catch(() => {});
     res.status(500).send("Server error during registration");
   } finally {
     client.release();
@@ -148,7 +160,17 @@ router.post("/login", async (req, res) => {
 
     res.json({ token, user: payload });
   } catch (err) {
-    console.error("Login error:", err.message);
+    logger.error("auth_login_db_error", {
+      requestId: req.requestId,
+      route: req.originalUrl,
+      message: err.message,
+    });
+    sendCriticalAlert(
+      "auth_db_error",
+      "Auth Route Database Error",
+      { requestId: req.requestId, route: req.originalUrl, message: err.message },
+      { remediable: false }
+    ).catch(() => {});
     res.status(500).send("Server Error during login");
   }
 });
@@ -197,10 +219,18 @@ router.post("/change-password", authMiddleware, async (req, res) => {
 
     res.json({ message: "Password updated successfully." });
   } catch (err) {
-    console.error(
-      `Error changing password for user ID ${userId}:`,
-      err.message
-    );
+    logger.error("auth_change_password_db_error", {
+      requestId: req.requestId,
+      route: req.originalUrl,
+      userId,
+      message: err.message,
+    });
+    sendCriticalAlert(
+      "auth_db_error",
+      "Auth Route Database Error",
+      { requestId: req.requestId, route: req.originalUrl, message: err.message },
+      { remediable: false }
+    ).catch(() => {});
     res.status(500).send("Server error changing password");
   }
 });

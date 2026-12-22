@@ -2,7 +2,7 @@
  * Lightweight in-memory fixed-window rate limiter middleware.
  * Can be disabled via ENABLE_RATE_LIMIT=false (e.g. for local benchmark suites).
  */
-function createRateLimiter({ windowMs, max, message, keyGenerator } = {}) {
+function createRateLimiter({ windowMs, max, message, keyGenerator, onLimitReached } = {}) {
   const hits = new Map();
   const effectiveWindowMs = Number.isFinite(windowMs) && windowMs > 0 ? windowMs : 15 * 60 * 1000;
   const effectiveMax = Number.isFinite(max) && max > 0 ? max : 30;
@@ -47,6 +47,19 @@ function createRateLimiter({ windowMs, max, message, keyGenerator } = {}) {
 
     if (entry.count > effectiveMax) {
       res.setHeader("Retry-After", String(resetSeconds));
+      if (typeof onLimitReached === "function") {
+        try {
+          Promise.resolve(
+            onLimitReached(req, key, {
+              count: entry.count,
+              max: effectiveMax,
+              resetSeconds,
+            })
+          ).catch(() => {});
+        } catch {
+          // Non-blocking: alert failures must never break rate-limit responses
+        }
+      }
       return res.status(429).json({ error: errorMessage });
     }
 

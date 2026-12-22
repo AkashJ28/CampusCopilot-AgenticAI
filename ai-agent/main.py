@@ -1,12 +1,18 @@
 from core import agent_factory
 import config
+import sys
 import uvicorn
 import time
 import json
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from pydantic import BaseModel
 from langchain_core.callbacks import BaseCallbackHandler
-from core.agent_factory import create_agent_executor 
+from core.agent_factory import create_agent_executor
+
+try:
+    import resource
+except ImportError:
+    resource = None
 
 class GroundingException(Exception):
     pass
@@ -110,11 +116,21 @@ def complexity_router(query_text: str):
     return "local", routing_confidence
 
 @app.post("/ask")
-async def ask_agent(query: Query):
+async def ask_agent(query: Query, request: Request):
+    request_id = request.headers.get("x-request-id", "-")
     if not executors or not executors.get("cloud"):
-        return {"response": "Sorry, the AI Agent is not initialized. Please check the server logs."}
+        print(f"[req_id={request_id}] AI Agent not initialized.")
+        return {
+            "response": "Sorry, the AI Agent is not initialized. Please check the server logs.",
+            "metadata": {
+                "tier": "cloud",
+                "error": True,
+                "error_type": "AgentNotInitialized",
+                "grounding_status": "error",
+            },
+        }
 
-    print(f"AI Agent received question: '{query.query}' for user: {query.user_identity.get('userId')}")
+    print(f"[req_id={request_id}] AI Agent received request for user: {query.user_identity.get('userId')}")
     
     name = query.user_identity.get('name', 'Unknown')
     role_id = query.user_identity.get('roleId')
@@ -282,11 +298,27 @@ async def ask_agent(query: Query):
                     }
                 }
             except Exception as e2:
-                print(f"❌ Error during failover cloud invocation: {e2}")
-                return {"response": "Sorry, I encountered an error while processing your request even after failover."}
+                print(f"[req_id={request_id}] ❌ Error during failover cloud invocation: {e2}")
+                return {
+                    "response": "Sorry, I encountered an error while processing your request even after failover.",
+                    "metadata": {
+                        "tier": tier,
+                        "error": True,
+                        "error_type": type(e2).__name__,
+                        "grounding_status": "error",
+                    },
+                }
         else:
-            print(f"❌ Error during cloud invocation: {e}")
-            return {"response": "Sorry, I encountered an error while processing your request."}
+            print(f"[req_id={request_id}] ❌ Error during cloud invocation: {e}")
+            return {
+                "response": "Sorry, I encountered an error while processing your request.",
+                "metadata": {
+                    "tier": tier,
+                    "error": True,
+                    "error_type": type(e).__name__,
+                    "grounding_status": "error",
+                },
+            }
 
     total_latency_sec = time.time() - cb.request_start
     ttft_sec = cb.first_token_time - cb.start_time if cb.first_token_time and cb.start_time else 0
@@ -348,9 +380,26 @@ async def ask_agent(query: Query):
 def read_root():
     return {"message": "Campus Copilot AI Agent is running."}
 
+def get_python_rss_mb():
+    if resource is None:
+        return None
+    try:
+        max_rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        if sys.platform == "darwin":
+            return round(max_rss / (1024 * 1024), 1)
+        return round(max_rss / 1024, 1)
+    except Exception:
+        return None
+
 @app.get("/health")
 def health_check():
-    return {"status": "ok", "local_llm_enabled": config.ENABLE_LOCAL_LLM}
+    cloud_ready = bool(executors and executors.get("cloud") is not None)
+    return {
+        "status": "ok" if cloud_ready else "degraded",
+        "cloud_ready": cloud_ready,
+        "local_llm_enabled": config.ENABLE_LOCAL_LLM,
+        "python_rss_mb": get_python_rss_mb(),
+    }
 
 if __name__ == "__main__":
     uvicorn.run(app, host="0.0.0.0", port=config.PORT)

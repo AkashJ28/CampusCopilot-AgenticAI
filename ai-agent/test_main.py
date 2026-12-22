@@ -1,0 +1,118 @@
+import asyncio
+import importlib
+import sys
+import types
+import unittest
+from unittest.mock import MagicMock
+
+
+def load_main_with_mocks(cloud_executor=None):
+    """Import ai-agent/main.py with lightweight mocks for external libs."""
+    for mod in list(sys.modules.keys()):
+        if mod in ("main", "config", "core", "core.agent_factory"):
+            del sys.modules[mod]
+
+    # Mock config
+    mock_config = types.ModuleType("config")
+    mock_config.ENABLE_LOCAL_LLM = False
+    mock_config.PORT = 8000
+    sys.modules["config"] = mock_config
+
+    # Mock core.agent_factory
+    mock_core = types.ModuleType("core")
+    mock_factory = types.ModuleType("core.agent_factory")
+    mock_factory.create_agent_executor = MagicMock(
+        return_value={"cloud": cloud_executor, "local": None}
+    )
+    mock_core.agent_factory = mock_factory
+    sys.modules["core"] = mock_core
+    sys.modules["core.agent_factory"] = mock_factory
+
+    # Mock uvicorn
+    mock_uvicorn = types.ModuleType("uvicorn")
+    mock_uvicorn.run = MagicMock()
+    sys.modules["uvicorn"] = mock_uvicorn
+
+    # Mock fastapi & pydantic
+    mock_fastapi = types.ModuleType("fastapi")
+
+    class FakeFastAPI:
+        def __init__(self, **kwargs):
+            pass
+
+        def post(self, *args, **kwargs):
+            return lambda fn: fn
+
+        def get(self, *args, **kwargs):
+            return lambda fn: fn
+
+    mock_fastapi.FastAPI = FakeFastAPI
+    mock_fastapi.Request = object
+    sys.modules["fastapi"] = mock_fastapi
+
+    mock_pydantic = types.ModuleType("pydantic")
+
+    class FakeBaseModel:
+        def __init__(self, **kwargs):
+            for k, v in kwargs.items():
+                setattr(self, k, v)
+
+    mock_pydantic.BaseModel = FakeBaseModel
+    sys.modules["pydantic"] = mock_pydantic
+
+    # Mock langchain_core.callbacks
+    mock_lc = types.ModuleType("langchain_core")
+    mock_lc_cb = types.ModuleType("langchain_core.callbacks")
+    mock_lc_cb.BaseCallbackHandler = object
+    sys.modules["langchain_core"] = mock_lc
+    sys.modules["langchain_core.callbacks"] = mock_lc_cb
+
+    import main
+    importlib.reload(main)
+    return main
+
+
+class TestAiAgentObservability(unittest.TestCase):
+    def test_health_cloud_ready_true_and_false(self):
+        main_ready = load_main_with_mocks(cloud_executor=MagicMock())
+        health_ok = main_ready.health_check()
+        self.assertEqual(health_ok["status"], "ok")
+        self.assertTrue(health_ok["cloud_ready"])
+        self.assertIn("python_rss_mb", health_ok)
+
+        main_degraded = load_main_with_mocks(cloud_executor=None)
+        health_deg = main_degraded.health_check()
+        self.assertEqual(health_deg["status"], "degraded")
+        self.assertFalse(health_deg["cloud_ready"])
+
+    def test_ask_agent_returns_error_metadata_on_cloud_exception(self):
+        failing_cloud = MagicMock()
+        failing_cloud.invoke.side_effect = RuntimeError("Azure 429")
+        main = load_main_with_mocks(cloud_executor=failing_cloud)
+
+        query = main.Query(
+            query="What is my schedule?",
+            user_identity={"userId": 1, "role": "Student", "studentId": 10},
+        )
+        req = types.SimpleNamespace(headers={"x-request-id": "req_abc_123"})
+
+        res = asyncio.run(main.ask_agent(query, req))
+        self.assertTrue(res["metadata"]["error"])
+        self.assertEqual(res["metadata"]["error_type"], "RuntimeError")
+        self.assertEqual(res["metadata"]["grounding_status"], "error")
+
+    def test_ask_agent_returns_error_metadata_when_uninitialized(self):
+        main = load_main_with_mocks(cloud_executor=None)
+        query = main.Query(
+            query="Hello",
+            user_identity={"userId": 1, "role": "Student"},
+        )
+        req = types.SimpleNamespace(headers={"x-request-id": "req_uninit"})
+
+        res = asyncio.run(main.ask_agent(query, req))
+        self.assertTrue(res["metadata"]["error"])
+        self.assertEqual(res["metadata"]["error_type"], "AgentNotInitialized")
+
+
+if __name__ == "__main__":
+    unittest.main()

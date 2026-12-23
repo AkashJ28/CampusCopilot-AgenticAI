@@ -1,3 +1,5 @@
+const { recordTelemetryEvent } = require("../services/metrics");
+
 const SERVICE_NAME = "campus-copilot-backend";
 
 const REDACTED_KEYS = new Set([
@@ -65,6 +67,7 @@ function emit(level, event, meta = {}) {
   } else {
     console.log(line);
   }
+  recordTelemetryEvent(entry);
 }
 
 module.exports = {

@@ -1,5 +1,6 @@
 require("dotenv").config();
 const crypto = require("crypto");
+const path = require("path");
 const express = require("express");
 const cors = require("cors");
 const axios = require("axios");
@@ -12,7 +13,11 @@ const {
   resolveAlert,
   getActiveAlerts,
 } = require("./services/notifier");
-const { recordHttpStatus, getMetricsSnapshot } = require("./services/metrics");
+const {
+  recordHttpStatus,
+  subscribeTelemetry,
+  getMetricsSnapshot,
+} = require("./services/metrics");
 
 const authMiddleware = require("./middleware/authMiddleware");
 const internalAuthMiddleware = require("./middleware/internalAuthMiddleware");
@@ -36,11 +41,29 @@ app.set("trust proxy", 1);
 function hasValidHealthSecret(req) {
   const expected = process.env.HEALTH_READY_SECRET;
   if (!expected) return true;
-  const provided = req.header("X-Health-Secret") || "";
+  const provided = String(
+    req.header("X-Health-Secret") || req.query?.secret || ""
+  );
   const a = Buffer.from(provided, "utf8");
   const b = Buffer.from(expected, "utf8");
   if (a.length !== b.length) return false;
   return crypto.timingSafeEqual(a, b);
+}
+
+function buildMetricsPayload() {
+  return {
+    status: "ok",
+    uptimeSec: Math.round(process.uptime()),
+    ...getMetricsSnapshot(),
+    circuitBreaker: chatRoutes.getCircuitBreakerState(),
+    memory: getMemoryStats(),
+    pool: {
+      totalCount: pool.totalCount ?? 0,
+      idleCount: pool.idleCount ?? 0,
+      waitingCount: pool.waitingCount ?? 0,
+    },
+    activeAlerts: getActiveAlerts(),
+  };
 }
 
 // Request ID + structured request logging middleware
@@ -259,19 +282,51 @@ app.get("/api/metrics", (req, res) => {
     return res.status(401).json({ error: "Unauthorized" });
   }
 
-  return res.json({
-    status: "ok",
-    uptimeSec: Math.round(process.uptime()),
-    ...getMetricsSnapshot(),
-    circuitBreaker: chatRoutes.getCircuitBreakerState(),
-    memory: getMemoryStats(),
-    pool: {
-      totalCount: pool.totalCount ?? 0,
-      idleCount: pool.idleCount ?? 0,
-      waitingCount: pool.waitingCount ?? 0,
-    },
-    activeAlerts: getActiveAlerts(),
+  return res.json(buildMetricsPayload());
+});
+
+// Live SSE telemetry stream (protected by HEALTH_READY_SECRET when set)
+app.get("/api/telemetry/stream", (req, res) => {
+  if (!hasValidHealthSecret(req)) {
+    return res.status(401).json({ error: "Unauthorized" });
+  }
+
+  res.setHeader("Content-Type", "text/event-stream");
+  res.setHeader("Cache-Control", "no-cache");
+  res.setHeader("Connection", "keep-alive");
+  if (typeof res.flushHeaders === "function") {
+    res.flushHeaders();
+  }
+
+  const sendSse = (eventName, data) => {
+    res.write(`event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`);
+  };
+
+  sendSse("snapshot", buildMetricsPayload());
+
+  const unsubscribe = subscribeTelemetry((entry) => {
+    sendSse("telemetry_event", entry);
   });
+
+  const heartbeat = setInterval(() => {
+    sendSse("snapshot", buildMetricsPayload());
+  }, 3000);
+  if (typeof heartbeat.unref === "function") {
+    heartbeat.unref();
+  }
+
+  req.on("close", () => {
+    clearInterval(heartbeat);
+    unsubscribe();
+  });
+});
+
+// Live Ops Telemetry Dashboard (protected by HEALTH_READY_SECRET when set)
+app.get("/ops", (req, res) => {
+  if (!hasValidHealthSecret(req)) {
+    return res.status(401).send("Unauthorized: provide ?secret=... or X-Health-Secret.");
+  }
+  return res.sendFile(path.join(__dirname, "views", "ops.html"));
 });
 
 app.use("/api/auth", authLimiter, authRoutes);

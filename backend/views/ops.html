@@ -1,0 +1,272 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Campus Copilot — Live Telemetry</title>
+  <style>
+    :root {
+      --bg: #090d16;
+      --card: #111827;
+      --border: #1f2937;
+      --text: #e5e7eb;
+      --muted: #9ca3af;
+      --ok: #10b981;
+      --warn: #f59e0b;
+      --err: #ef4444;
+      --info: #3b82f6;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 20px;
+      font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+    }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      margin-bottom: 18px;
+      padding-bottom: 12px;
+      border-bottom: 1px solid var(--border);
+    }
+    h1 { font-size: 1.25rem; margin: 0; }
+    .status-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 12px;
+      border-radius: 999px;
+      font-size: 0.85rem;
+      background: var(--card);
+      border: 1px solid var(--border);
+    }
+    .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--warn); }
+    .dot.live { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
+    .dot.off { background: var(--err); }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 14px;
+      margin-bottom: 18px;
+    }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px;
+    }
+    .label { color: var(--muted); font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.04em; }
+    .value { font-size: 1.5rem; font-weight: 700; margin: 6px 0 4px; }
+    .sub { color: var(--muted); font-size: 0.82rem; }
+    .bar-bg {
+      height: 6px;
+      background: #1f2937;
+      border-radius: 999px;
+      overflow: hidden;
+      margin-top: 8px;
+    }
+    .bar-fill { height: 100%; background: var(--ok); width: 0%; transition: width 0.3s ease; }
+    .section-title { font-size: 0.95rem; font-weight: 600; margin: 0 0 10px; }
+    .feed {
+      background: #060910;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px;
+      max-height: 440px;
+      overflow-y: auto;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.8rem;
+    }
+    .row {
+      display: grid;
+      grid-template-columns: 95px 68px 190px 1fr;
+      gap: 10px;
+      padding: 6px 4px;
+      border-bottom: 1px solid #131a29;
+      align-items: baseline;
+    }
+    .row:last-child { border-bottom: none; }
+    .lvl { font-weight: 700; }
+    .lvl-INFO { color: var(--info); }
+    .lvl-WARN { color: var(--warn); }
+    .lvl-ERROR, .lvl-FATAL { color: var(--err); }
+    .evt { color: #c4b5fd; word-break: break-all; }
+    .meta { color: var(--muted); word-break: break-all; }
+    @media (max-width: 720px) {
+      .row { grid-template-columns: 1fr; gap: 2px; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>Campus Copilot — Live Telemetry</h1>
+      <div class="sub" id="uptime">Connecting to SSE stream...</div>
+    </div>
+    <div class="status-pill">
+      <span class="dot" id="conn-dot"></span>
+      <span id="conn-text">Connecting...</span>
+    </div>
+  </header>
+
+  <section class="grid">
+    <div class="card">
+      <div class="label">Container RAM (512 MB Cap)</div>
+      <div class="value" id="ram-val">-- MB</div>
+      <div class="sub" id="ram-sub">Node RSS: -- MB</div>
+      <div class="bar-bg"><div class="bar-fill" id="ram-bar"></div></div>
+    </div>
+    <div class="card">
+      <div class="label">HTTP Traffic (Last 5 Min)</div>
+      <div class="value" id="http-val">--</div>
+      <div class="sub" id="http-sub">2xx: 0 | 4xx: 0 | 5xx: 0</div>
+    </div>
+    <div class="card">
+      <div class="label">AI Chat Latency</div>
+      <div class="value" id="lat-val">-- ms</div>
+      <div class="sub" id="lat-sub">p95: -- ms (0 samples)</div>
+    </div>
+    <div class="card">
+      <div class="label">Daily AI Usage & Cost</div>
+      <div class="value" id="ai-val">0 reqs</div>
+      <div class="sub" id="ai-sub">0 tokens | $0.0000</div>
+    </div>
+    <div class="card">
+      <div class="label">Circuit Breaker & DB Pool</div>
+      <div class="value" id="cb-val">closed</div>
+      <div class="sub" id="pool-sub">Pool: 0 total / 0 idle / 0 waiting</div>
+    </div>
+    <div class="card">
+      <div class="label">Active Alerts</div>
+      <div class="value" id="alert-val">0</div>
+      <div class="sub" id="alert-sub">All systems nominal</div>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="section-title">Live Structured Event Stream (Latest 50)</div>
+    <div class="feed" id="feed"></div>
+  </section>
+
+  <script>
+    const params = new URLSearchParams(window.location.search);
+    const secret = params.get("secret");
+    const streamUrl = secret
+      ? `/api/telemetry/stream?secret=${encodeURIComponent(secret)}`
+      : "/api/telemetry/stream";
+
+    const connDot = document.getElementById("conn-dot");
+    const connText = document.getElementById("conn-text");
+    const feedEl = document.getElementById("feed");
+
+    function renderSnapshot(data) {
+      document.getElementById("uptime").textContent =
+        `Uptime: ${data.uptimeSec}s | Date: ${data.dailyAiUsage?.date || "-"}`;
+
+      const mem = data.memory || {};
+      const used = mem.containerUsedMb ?? mem.nodeRssMb ?? 0;
+      const limit = mem.containerLimitMb || 512;
+      const pct = Math.min(100, Math.round((used / limit) * 100));
+      document.getElementById("ram-val").textContent = `${used} MB`;
+      document.getElementById("ram-sub").textContent =
+        `Node RSS: ${mem.nodeRssMb ?? "-"} MB | Limit: ${limit} MB`;
+      const ramBar = document.getElementById("ram-bar");
+      ramBar.style.width = `${pct}%`;
+      ramBar.style.background = pct >= 78 ? "var(--err)" : pct >= 60 ? "var(--warn)" : "var(--ok)";
+
+      const h5 = data.http?.last5Min || {};
+      document.getElementById("http-val").textContent = `${h5.total || 0} reqs`;
+      document.getElementById("http-sub").textContent =
+        `2xx: ${h5["2xx"] || 0} | 4xx: ${h5["4xx"] || 0} | 5xx: ${h5["5xx"] || 0}`;
+
+      const lat = data.chatLatencyMs || {};
+      document.getElementById("lat-val").textContent =
+        lat.p50 !== null && lat.p50 !== undefined ? `${lat.p50} ms (p50)` : "-- ms";
+      document.getElementById("lat-sub").textContent =
+        `p95: ${lat.p95 ?? "--"} ms (${lat.samples || 0} samples)`;
+
+      const ai = data.dailyAiUsage || {};
+      document.getElementById("ai-val").textContent = `${ai.requests || 0} reqs`;
+      document.getElementById("ai-sub").textContent =
+        `${ai.tokenUsageEstimated || 0} tokens | $${Number(ai.estimatedCostUsd || 0).toFixed(4)}`;
+
+      const cb = data.circuitBreaker || {};
+      const cbEl = document.getElementById("cb-val");
+      cbEl.textContent = cb.state || "closed";
+      cbEl.style.color = cb.state === "open" ? "var(--err)" : cb.state === "half_open" ? "var(--warn)" : "var(--ok)";
+      const pool = data.pool || {};
+      document.getElementById("pool-sub").textContent =
+        `Pool: ${pool.totalCount || 0} total / ${pool.idleCount || 0} idle / ${pool.waitingCount || 0} waiting`;
+
+      const alerts = data.activeAlerts || [];
+      const alertEl = document.getElementById("alert-val");
+      alertEl.textContent = String(alerts.length);
+      alertEl.style.color = alerts.length > 0 ? "var(--err)" : "var(--ok)";
+      document.getElementById("alert-sub").textContent =
+        alerts.length > 0 ? alerts.map((a) => a.alertKey).join(", ") : "All systems nominal";
+    }
+
+    function buildRow(entry) {
+      const row = document.createElement("div");
+      row.className = "row";
+      const ts = (entry.timestamp || "").slice(11, 23);
+      const { timestamp, level, service, event, ...rest } = entry;
+
+      const c1 = document.createElement("span");
+      c1.className = "meta";
+      c1.textContent = ts;
+
+      const c2 = document.createElement("span");
+      c2.className = `lvl lvl-${level}`;
+      c2.textContent = level || "INFO";
+
+      const c3 = document.createElement("span");
+      c3.className = "evt";
+      c3.textContent = event || "-";
+
+      const c4 = document.createElement("span");
+      c4.className = "meta";
+      c4.textContent = JSON.stringify(rest);
+
+      row.append(c1, c2, c3, c4);
+      return row;
+    }
+
+    function renderFeed(events) {
+      feedEl.innerHTML = "";
+      for (const entry of events || []) {
+        feedEl.appendChild(buildRow(entry));
+      }
+    }
+
+    const es = new EventSource(streamUrl);
+    es.onopen = () => {
+      connDot.className = "dot live";
+      connText.textContent = "Live (SSE)";
+    };
+    es.onerror = () => {
+      connDot.className = "dot off";
+      connText.textContent = "Reconnecting...";
+    };
+    es.addEventListener("snapshot", (ev) => {
+      const data = JSON.parse(ev.data);
+      renderSnapshot(data);
+      if (Array.isArray(data.recentEvents)) {
+        renderFeed(data.recentEvents);
+      }
+    });
+    es.addEventListener("telemetry_event", (ev) => {
+      const entry = JSON.parse(ev.data);
+      feedEl.prepend(buildRow(entry));
+      while (feedEl.children.length > 50) {
+        feedEl.removeChild(feedEl.lastChild);
+      }
+    });
+  </script>
+</body>
+</html>

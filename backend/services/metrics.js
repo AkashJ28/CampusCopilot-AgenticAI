@@ -1,10 +1,17 @@
+const EventEmitter = require("events");
+
 const FIVE_MIN_MS = 5 * 60 * 1000;
 const ONE_HOUR_MS = 60 * 60 * 1000;
 const MAX_CHAT_LATENCY_SAMPLES = 200;
 const MAX_HTTP_EVENTS = 5000;
+const MAX_RECENT_EVENTS = 50;
+
+const telemetryBus = new EventEmitter();
+telemetryBus.setMaxListeners(50);
 
 const httpEvents = [];
 const chatLatencies = [];
+const recentEvents = [];
 
 function getUtcDateKey() {
   return new Date().toISOString().slice(0, 10);
@@ -57,6 +64,20 @@ function recordChatCompletion({ latencyMs, tokens = 0, costUsd = 0 }) {
   }
 }
 
+function recordTelemetryEvent(entry) {
+  if (!entry || entry.level === "DEBUG") return;
+  recentEvents.unshift(entry);
+  if (recentEvents.length > MAX_RECENT_EVENTS) {
+    recentEvents.length = MAX_RECENT_EVENTS;
+  }
+  telemetryBus.emit("event", entry);
+}
+
+function subscribeTelemetry(listener) {
+  telemetryBus.on("event", listener);
+  return () => telemetryBus.off("event", listener);
+}
+
 function summarizeWindow(sinceMs) {
   const counts = { "2xx": 0, "3xx": 0, "4xx": 0, "5xx": 0, total: 0 };
   for (const ev of httpEvents) {
@@ -101,12 +122,14 @@ function getMetricsSnapshot() {
       p95: percentile(sortedLatencies, 95),
     },
     dailyAiUsage: tokenStats,
+    recentEvents: [...recentEvents],
   };
 }
 
 function _resetMetricsForTests() {
   httpEvents.length = 0;
   chatLatencies.length = 0;
+  recentEvents.length = 0;
   dailyTokens = {
     date: getUtcDateKey(),
     requests: 0,
@@ -118,6 +141,8 @@ function _resetMetricsForTests() {
 module.exports = {
   recordHttpStatus,
   recordChatCompletion,
+  recordTelemetryEvent,
+  subscribeTelemetry,
   getMetricsSnapshot,
   _resetMetricsForTests,
 };

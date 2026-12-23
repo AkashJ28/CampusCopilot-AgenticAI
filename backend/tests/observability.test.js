@@ -408,6 +408,27 @@ test("app: /api/health (DB-free), /api/health/ready (200/503), and global JSON e
   assert.equal(authMetrics.json.status, "ok");
   assert.ok(authMetrics.json.http.last5Min.total > 0);
   assert.ok(authMetrics.json.circuitBreaker);
+
+  // 9. GET /ops protected by HEALTH_READY_SECRET and returns HTML
+  const unauthOps = await httpRequest(`${baseUrl}/ops`);
+  assert.equal(unauthOps.status, 401);
+  const authOps = await httpRequest(`${baseUrl}/ops?secret=my-health-secret`);
+  assert.equal(authOps.status, 200);
+  assert.ok(authOps.text.includes("Campus Copilot — Live Telemetry"));
+
+  // 10. GET /api/telemetry/stream (SSE) protected and streams initial snapshot
+  const unauthStream = await httpRequest(`${baseUrl}/api/telemetry/stream`);
+  assert.equal(unauthStream.status, 401);
+
+  const sseRes = await fetch(`${baseUrl}/api/telemetry/stream?secret=my-health-secret`);
+  assert.equal(sseRes.status, 200);
+  assert.ok(sseRes.headers.get("content-type").includes("text/event-stream"));
+  const reader = sseRes.body.getReader();
+  const { value } = await reader.read();
+  const chunk = new TextDecoder().decode(value);
+  assert.ok(chunk.includes("event: snapshot"));
+  assert.ok(chunk.includes("circuitBreaker"));
+  await reader.cancel();
 });
 
 test("metrics: percentile math (p50/p95) and bounded buffers", () => {
@@ -415,11 +436,16 @@ test("metrics: percentile math (p50/p95) and bounded buffers", () => {
   for (let i = 1; i <= 100; i++) {
     metrics.recordChatCompletion({ latencyMs: i * 10, tokens: 10, costUsd: 0.001 });
   }
+  for (let i = 1; i <= 60; i++) {
+    metrics.recordTelemetryEvent({ timestamp: "t", level: "INFO", event: `ev_${i}` });
+  }
   const snap = metrics.getMetricsSnapshot();
   assert.equal(snap.chatLatencyMs.samples, 100);
   assert.equal(snap.chatLatencyMs.p50, 500);
   assert.equal(snap.chatLatencyMs.p95, 950);
   assert.equal(snap.dailyAiUsage.requests, 100);
   assert.equal(snap.dailyAiUsage.tokenUsageEstimated, 1000);
+  assert.equal(snap.recentEvents.length, 50);
+  assert.equal(snap.recentEvents[0].event, "ev_60");
   metrics._resetMetricsForTests();
 });

@@ -26,6 +26,7 @@ let dailyUsage = {
 const circuitBreaker = {
   consecutiveFailures: 0,
   openUntil: 0,
+  halfOpenInFlight: false,
 };
 
 function getBreakerConfig() {
@@ -40,6 +41,7 @@ function getBreakerConfig() {
 
 function recordBreakerFailure(requestId) {
   const { threshold, cooldownMs } = getBreakerConfig();
+  circuitBreaker.halfOpenInFlight = false;
   circuitBreaker.consecutiveFailures += 1;
   if (circuitBreaker.consecutiveFailures >= threshold) {
     circuitBreaker.openUntil = Date.now() + cooldownMs;
@@ -54,12 +56,19 @@ function recordBreakerFailure(requestId) {
 function resetBreaker() {
   circuitBreaker.consecutiveFailures = 0;
   circuitBreaker.openUntil = 0;
+  circuitBreaker.halfOpenInFlight = false;
 }
 
 function getCircuitBreakerState() {
   const now = Date.now();
+  let state = "closed";
+  if (circuitBreaker.openUntil > now) {
+    state = "open";
+  } else if (circuitBreaker.openUntil > 0) {
+    state = "half_open";
+  }
   return {
-    state: circuitBreaker.openUntil > now ? "open" : "closed",
+    state,
     consecutiveFailures: circuitBreaker.consecutiveFailures,
     openRemainingMs: Math.max(0, circuitBreaker.openUntil - now),
   };
@@ -91,15 +100,26 @@ router.post("/", async (req, res) => {
     return res.status(500).json({ error: "AI Agent config error." });
   }
 
-  // Fast-fail if Express -> FastAPI circuit breaker is open
-  if (circuitBreaker.openUntil > Date.now()) {
+  // Fast-fail if Express -> FastAPI circuit breaker is open (or half-open probe already in flight)
+  const now = Date.now();
+  let isHalfOpenProbe = false;
+  if (circuitBreaker.openUntil > now) {
     logger.warn("ai_agent_circuit_open", {
       requestId: req.requestId,
-      retryAfterMs: circuitBreaker.openUntil - Date.now(),
+      retryAfterMs: circuitBreaker.openUntil - now,
     });
     return res.status(503).json({
       error: "AI service temporarily unavailable. Please try again shortly.",
     });
+  }
+  if (circuitBreaker.openUntil > 0) {
+    if (circuitBreaker.halfOpenInFlight) {
+      return res.status(503).json({
+        error: "AI service temporarily unavailable. Please try again shortly.",
+      });
+    }
+    circuitBreaker.halfOpenInFlight = true;
+    isHalfOpenProbe = true;
   }
 
   // Global daily AI cost cap (bypassed when ENABLE_RATE_LIMIT=false for local benchmarks)
@@ -298,8 +318,15 @@ router.post("/", async (req, res) => {
       metadata,
     });
   } catch (err) {
-    recordBreakerFailure(req.requestId);
-    const status = err.response?.status || "network";
+    if (isHalfOpenProbe) {
+      circuitBreaker.halfOpenInFlight = false;
+    }
+    const httpStatus = err.response?.status;
+    // Only trip circuit breaker on network/timeout/5xx upstream failures, not 4xx client errors
+    if (!httpStatus || httpStatus >= 500) {
+      recordBreakerFailure(req.requestId);
+    }
+    const status = httpStatus || "network";
     const aiAgentLatencyMs = Date.now() - agentStartMs;
     logger.error("ai_agent_unreachable", {
       requestId: req.requestId,

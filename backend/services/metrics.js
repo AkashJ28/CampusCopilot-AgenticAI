@@ -1,6 +1,7 @@
 const FIVE_MIN_MS = 5 * 60 * 1000;
 const ONE_HOUR_MS = 60 * 60 * 1000;
 const MAX_CHAT_LATENCY_SAMPLES = 200;
+const MAX_HTTP_EVENTS = 5000;
 
 const httpEvents = [];
 const chatLatencies = [];
@@ -27,6 +28,9 @@ function recordHttpStatus(statusCode) {
   const now = Date.now();
   httpEvents.push({ ts: now, statusCode });
   pruneOldEvents(now);
+  if (httpEvents.length > MAX_HTTP_EVENTS) {
+    httpEvents.splice(0, httpEvents.length - MAX_HTTP_EVENTS);
+  }
 }
 
 function recordChatCompletion({ latencyMs, tokens = 0, costUsd = 0 }) {

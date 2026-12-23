@@ -409,3 +409,17 @@ test("app: /api/health (DB-free), /api/health/ready (200/503), and global JSON e
   assert.ok(authMetrics.json.http.last5Min.total > 0);
   assert.ok(authMetrics.json.circuitBreaker);
 });
+
+test("metrics: percentile math (p50/p95) and bounded buffers", () => {
+  metrics._resetMetricsForTests();
+  for (let i = 1; i <= 100; i++) {
+    metrics.recordChatCompletion({ latencyMs: i * 10, tokens: 10, costUsd: 0.001 });
+  }
+  const snap = metrics.getMetricsSnapshot();
+  assert.equal(snap.chatLatencyMs.samples, 100);
+  assert.equal(snap.chatLatencyMs.p50, 500);
+  assert.equal(snap.chatLatencyMs.p95, 950);
+  assert.equal(snap.dailyAiUsage.requests, 100);
+  assert.equal(snap.dailyAiUsage.tokenUsageEstimated, 1000);
+  metrics._resetMetricsForTests();
+});

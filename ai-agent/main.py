@@ -1,10 +1,13 @@
 from core import agent_factory
 import config
 import sys
+import traceback
 import uvicorn
 import time
 import json
+from datetime import datetime, timezone
 from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from langchain_core.callbacks import BaseCallbackHandler
 from core.agent_factory import create_agent_executor
@@ -14,20 +17,65 @@ try:
 except ImportError:
     resource = None
 
+SERVICE_NAME = "campus-copilot-ai-agent"
+
+
+def log_json(level: str, event: str, request_id: str = "-", **meta):
+    entry = {
+        "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z",
+        "level": level,
+        "service": SERVICE_NAME,
+        "event": event,
+        "requestId": request_id,
+        **meta,
+    }
+    line = json.dumps(entry, default=str)
+    if level in ("ERROR", "FATAL"):
+        print(line, file=sys.stderr, flush=True)
+    else:
+        print(line, flush=True)
+
+
 class GroundingException(Exception):
     pass
 
 try:
     executors = create_agent_executor()
-    print("✅ AI Agent Executors created successfully and are ready.")
+    log_json("INFO", "ai_agent_executors_ready")
 except Exception as e:
-    print(f"❌ CRITICAL ERROR: Failed to create AI Agent Executors. {e}")
+    log_json("ERROR", "ai_agent_executors_init_failed", errorType=type(e).__name__, message=str(e))
     executors = None
 
 app = FastAPI(
     title="Campus Copilot AI Agent",
     description="The AI brain service that connects to the Node.js backend.",
 )
+
+
+@app.exception_handler(Exception)
+async def global_exception_handler(request: Request, exc: Exception):
+    request_id = request.headers.get("x-request-id", "-")
+    log_json(
+        "ERROR",
+        "ai_agent_unhandled_exception",
+        request_id=request_id,
+        path=str(request.url.path),
+        errorType=type(exc).__name__,
+        message=str(exc),
+        stack=traceback.format_exc(),
+    )
+    return JSONResponse(
+        status_code=500,
+        content={
+            "response": "Sorry, I encountered an unexpected server error.",
+            "metadata": {
+                "tier": "cloud",
+                "error": True,
+                "error_type": type(exc).__name__,
+                "grounding_status": "error",
+            },
+        },
+    )
 
 class Query(BaseModel):
     query: str
@@ -45,6 +93,7 @@ class TimingCallbackHandler(BaseCallbackHandler):
         self.user_identity = user_identity or {}
         self.logic_trace_steps = []
         self.tool_execution_count = 0
+        self.security_event = None
 
     def on_llm_start(self, serialized, prompts, **kwargs):
         self.start_time = time.time()
@@ -119,7 +168,7 @@ def complexity_router(query_text: str):
 async def ask_agent(query: Query, request: Request):
     request_id = request.headers.get("x-request-id", "-")
     if not executors or not executors.get("cloud"):
-        print(f"[req_id={request_id}] AI Agent not initialized.")
+        log_json("ERROR", "ai_agent_not_initialized", request_id=request_id)
         return {
             "response": "Sorry, the AI Agent is not initialized. Please check the server logs.",
             "metadata": {
@@ -130,7 +179,13 @@ async def ask_agent(query: Query, request: Request):
             },
         }
 
-    print(f"[req_id={request_id}] AI Agent received request for user: {query.user_identity.get('userId')}")
+    log_json(
+        "INFO",
+        "ai_agent_request_received",
+        request_id=request_id,
+        userId=query.user_identity.get("userId"),
+        role=query.user_identity.get("role"),
+    )
     
     name = query.user_identity.get('name', 'Unknown')
     role_id = query.user_identity.get('roleId')
@@ -217,8 +272,16 @@ async def ask_agent(query: Query, request: Request):
                             tool_args["professor_id"] = int(jwt_prof_id) if jwt_prof_id else None
 
                         if id_mismatch_attempted:
+                            cb.security_event = "id_mismatch"
                             cb.logic_trace_steps.insert(0, "[SEC_ALERT: ID_MISMATCH_ATTEMPTED]")
                             cb.logic_trace_steps.append(f"[ID Overwritten] -> [Tool: {tool_name}]")
+                            log_json(
+                                "WARN",
+                                "security_id_mismatch_intercepted",
+                                request_id=request_id,
+                                userId=query.user_identity.get("userId"),
+                                tool=tool_name,
+                            )
                         else:
                             cb.logic_trace_steps.append(f"[ID Verified] -> [Tool: {tool_name}]")
 
@@ -298,7 +361,14 @@ async def ask_agent(query: Query, request: Request):
                     }
                 }
             except Exception as e2:
-                print(f"[req_id={request_id}] ❌ Error during failover cloud invocation: {e2}")
+                log_json(
+                    "ERROR",
+                    "ai_agent_failover_error",
+                    request_id=request_id,
+                    tier=tier,
+                    errorType=type(e2).__name__,
+                    message=str(e2),
+                )
                 return {
                     "response": "Sorry, I encountered an error while processing your request even after failover.",
                     "metadata": {
@@ -309,7 +379,14 @@ async def ask_agent(query: Query, request: Request):
                     },
                 }
         else:
-            print(f"[req_id={request_id}] ❌ Error during cloud invocation: {e}")
+            log_json(
+                "ERROR",
+                "ai_agent_cloud_error",
+                request_id=request_id,
+                tier=tier,
+                errorType=type(e).__name__,
+                message=str(e),
+            )
             return {
                 "response": "Sorry, I encountered an error while processing your request.",
                 "metadata": {
@@ -371,6 +448,7 @@ async def ask_agent(query: Query, request: Request):
             "estimated_cost_usd": estimated_cost_usd,
             "savings_usd": savings_usd,
             "grounding_status": grounding_status,
+            "security_event": getattr(cb, "security_event", None),
             "logic_trace": logic_trace,
             "recursive_steps": getattr(cb, 'tool_execution_count', 0)
         }

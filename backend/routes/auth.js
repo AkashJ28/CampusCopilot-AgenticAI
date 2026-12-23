@@ -80,6 +80,11 @@ router.post("/register", async (req, res) => {
     }
 
     await client.query("COMMIT"); // Commit transaction
+    logger.info("auth_register_success", {
+      requestId: req.requestId,
+      userId: newUserId,
+      role,
+    });
     res
       .status(201)
       .json({ message: `User registered successfully as a ${role}!` });
@@ -131,16 +136,34 @@ router.post("/login", async (req, res) => {
     );
 
     // Validate user existence
-    if (userResult.rows.length === 0)
+    if (userResult.rows.length === 0) {
+      logger.warn("auth_login_failed", {
+        requestId: req.requestId,
+        reason: "user_not_found",
+      });
       return res.status(401).json({ error: "Invalid credentials" });
+    }
 
     const user = userResult.rows[0];
-    if (!user.is_active)
+    if (!user.is_active) {
+      logger.warn("auth_login_failed", {
+        requestId: req.requestId,
+        userId: user.user_id,
+        reason: "account_inactive",
+      });
       return res.status(403).json({ error: "Account is inactive." });
+    }
 
     // Compare passwords
     const isMatch = await bcrypt.compare(password, user.password_hash);
-    if (!isMatch) return res.status(401).json({ error: "Invalid credentials" });
+    if (!isMatch) {
+      logger.warn("auth_login_failed", {
+        requestId: req.requestId,
+        userId: user.user_id,
+        reason: "invalid_password",
+      });
+      return res.status(401).json({ error: "Invalid credentials" });
+    }
 
     // Prepare JWT payload
     const payload = {
@@ -156,6 +179,12 @@ router.post("/login", async (req, res) => {
     // Sign token (expires in 3 hours)
     const token = jwt.sign(payload, process.env.JWT_SECRET, {
       expiresIn: "3h",
+    });
+
+    logger.info("auth_login_success", {
+      requestId: req.requestId,
+      userId: user.user_id,
+      role: user.role_name,
     });
 
     res.json({ token, user: payload });
@@ -216,6 +245,11 @@ router.post("/change-password", authMiddleware, async (req, res) => {
       hashedNewPassword,
       userId,
     ]);
+
+    logger.info("auth_password_changed", {
+      requestId: req.requestId,
+      userId,
+    });
 
     res.json({ message: "Password updated successfully." });
   } catch (err) {

@@ -2,13 +2,30 @@ const crypto = require("crypto");
 const axios = require("axios");
 const logger = require("../utils/logger");
 
+const ONE_HOUR_MS = 60 * 60 * 1000;
+const DISCORD_MAX_CHARS = 1950;
+
 const lastSentAt = new Map();
 const suppressedCounts = new Map();
 const activeAlerts = new Map();
+const remediationTimestamps = [];
 
 function getDefaultCooldownMs() {
   const minutes = Number(process.env.ALERT_COOLDOWN_MINUTES);
   return (Number.isFinite(minutes) && minutes >= 0 ? minutes : 10) * 60 * 1000;
+}
+
+function getRemediationMaxPerHour() {
+  const parsed = Number(process.env.REMEDIATION_MAX_PER_HOUR);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 3;
+}
+
+function canDispatchRemediation(now) {
+  const cutoff = now - ONE_HOUR_MS;
+  while (remediationTimestamps.length > 0 && remediationTimestamps[0] < cutoff) {
+    remediationTimestamps.shift();
+  }
+  return remediationTimestamps.length < getRemediationMaxPerHour();
 }
 
 function buildEnvelope({
@@ -73,9 +90,52 @@ function formatHumanWebhookPayload(envelope, format) {
   const text = lines.join("\n");
 
   if (fmt === "discord") {
-    return { content: text };
+    const truncated =
+      text.length > DISCORD_MAX_CHARS
+        ? `${text.slice(0, DISCORD_MAX_CHARS - 3)}...`
+        : text;
+    return { content: truncated };
   }
-  // slack and teams both accept { text }
+
+  if (fmt === "teams") {
+    // Power Automate Workflows Adaptive Card format
+    return {
+      type: "message",
+      attachments: [
+        {
+          contentType: "application/vnd.microsoft.card.adaptive",
+          content: {
+            $schema: "http://adaptivecards.io/schemas/adaptive-card.json",
+            type: "AdaptiveCard",
+            version: "1.4",
+            body: [
+              {
+                type: "TextBlock",
+                text: `${icon}: ${envelope.title}`,
+                weight: "Bolder",
+                size: "Medium",
+                wrap: true,
+              },
+              {
+                type: "FactSet",
+                facts: [
+                  { title: "Incident", value: `${envelope.incidentId} (${envelope.alertKey})` },
+                  { title: "Environment", value: envelope.environment },
+                  { title: "Remediable", value: String(envelope.remediable) },
+                  { title: "Context", value: JSON.stringify(envelope.context || {}) },
+                  ...(envelope.runbookHint
+                    ? [{ title: "Runbook", value: envelope.runbookHint }]
+                    : []),
+                ],
+              },
+            ],
+          },
+        },
+      ],
+    };
+  }
+
+  // slack default
   return { text };
 }
 
@@ -103,28 +163,43 @@ async function dispatchWebhooks(envelope) {
 
   const remediationUrl = process.env.REMEDIATION_WEBHOOK_URL;
   if (remediationUrl && envelope.remediable === true) {
-    const rawBody = JSON.stringify(envelope);
-    const headers = { "Content-Type": "application/json" };
+    const now = Date.now();
+    if (!canDispatchRemediation(now)) {
+      logger.warn("remediation_webhook_rate_capped", {
+        alertKey: envelope.alertKey,
+        incidentId: envelope.incidentId,
+        maxPerHour: getRemediationMaxPerHour(),
+      });
+    } else {
+      remediationTimestamps.push(now);
+      const rawBody = JSON.stringify(envelope);
+      const timestamp = String(Math.floor(now / 1000));
+      const headers = {
+        "Content-Type": "application/json",
+        "X-Incident-Timestamp": timestamp,
+      };
 
-    if (process.env.REMEDIATION_WEBHOOK_SECRET) {
-      const signature = crypto
-        .createHmac("sha256", process.env.REMEDIATION_WEBHOOK_SECRET)
-        .update(rawBody)
-        .digest("hex");
-      headers["X-Incident-Signature"] = `sha256=${signature}`;
+      if (process.env.REMEDIATION_WEBHOOK_SECRET) {
+        const signedPayload = `${timestamp}.${rawBody}`;
+        const signature = crypto
+          .createHmac("sha256", process.env.REMEDIATION_WEBHOOK_SECRET)
+          .update(signedPayload)
+          .digest("hex");
+        headers["X-Incident-Signature"] = `sha256=${signature}`;
+      }
+
+      deliveries.push(
+        axios
+          .post(remediationUrl, rawBody, { headers, timeout: 5000 })
+          .catch((err) => {
+            logger.warn("remediation_webhook_delivery_failed", {
+              alertKey: envelope.alertKey,
+              incidentId: envelope.incidentId,
+              message: err.message,
+            });
+          })
+      );
     }
-
-    deliveries.push(
-      axios
-        .post(remediationUrl, rawBody, { headers, timeout: 5000 })
-        .catch((err) => {
-          logger.warn("remediation_webhook_delivery_failed", {
-            alertKey: envelope.alertKey,
-            incidentId: envelope.incidentId,
-            message: err.message,
-          });
-        })
-    );
   }
 
   if (deliveries.length > 0) {
@@ -214,10 +289,18 @@ async function resolveAlert(alertKey, title, details = {}) {
   return { sent: true, resolved: true, envelope };
 }
 
+function getActiveAlerts() {
+  return Array.from(activeAlerts.entries()).map(([alertKey, info]) => ({
+    alertKey,
+    ...info,
+  }));
+}
+
 function _resetStateForTests() {
   lastSentAt.clear();
   suppressedCounts.clear();
   activeAlerts.clear();
+  remediationTimestamps.length = 0;
 }
 
 module.exports = {
@@ -225,5 +308,6 @@ module.exports = {
   resolveAlert,
   buildEnvelope,
   formatHumanWebhookPayload,
+  getActiveAlerts,
   _resetStateForTests,
 };

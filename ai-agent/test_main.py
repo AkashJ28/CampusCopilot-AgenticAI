@@ -33,8 +33,16 @@ def load_main_with_mocks(cloud_executor=None):
     mock_uvicorn.run = MagicMock()
     sys.modules["uvicorn"] = mock_uvicorn
 
-    # Mock fastapi & pydantic
+    # Mock fastapi, fastapi.responses & pydantic
     mock_fastapi = types.ModuleType("fastapi")
+    mock_fastapi_responses = types.ModuleType("fastapi.responses")
+
+    class FakeJSONResponse:
+        def __init__(self, status_code=200, content=None):
+            self.status_code = status_code
+            self.content = content
+
+    mock_fastapi_responses.JSONResponse = FakeJSONResponse
 
     class FakeFastAPI:
         def __init__(self, **kwargs):
@@ -46,9 +54,13 @@ def load_main_with_mocks(cloud_executor=None):
         def get(self, *args, **kwargs):
             return lambda fn: fn
 
+        def exception_handler(self, *args, **kwargs):
+            return lambda fn: fn
+
     mock_fastapi.FastAPI = FakeFastAPI
     mock_fastapi.Request = object
     sys.modules["fastapi"] = mock_fastapi
+    sys.modules["fastapi.responses"] = mock_fastapi_responses
 
     mock_pydantic = types.ModuleType("pydantic")
 
@@ -112,6 +124,17 @@ class TestAiAgentObservability(unittest.TestCase):
         res = asyncio.run(main.ask_agent(query, req))
         self.assertTrue(res["metadata"]["error"])
         self.assertEqual(res["metadata"]["error_type"], "AgentNotInitialized")
+
+    def test_global_exception_handler_returns_error_json(self):
+        main = load_main_with_mocks(cloud_executor=MagicMock())
+        req = types.SimpleNamespace(
+            headers={"x-request-id": "req_exc_1"},
+            url=types.SimpleNamespace(path="/ask"),
+        )
+        resp = asyncio.run(main.global_exception_handler(req, ValueError("boom")))
+        self.assertEqual(resp.status_code, 500)
+        self.assertTrue(resp.content["metadata"]["error"])
+        self.assertEqual(resp.content["metadata"]["error_type"], "ValueError")
 
 
 if __name__ == "__main__":

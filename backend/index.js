@@ -7,7 +7,12 @@ const axios = require("axios");
 const pool = require("./db");
 const logger = require("./utils/logger");
 const { getMemoryStats } = require("./utils/memoryMonitor");
-const { sendCriticalAlert, resolveAlert } = require("./services/notifier");
+const {
+  sendCriticalAlert,
+  resolveAlert,
+  getActiveAlerts,
+} = require("./services/notifier");
+const { recordHttpStatus, getMetricsSnapshot } = require("./services/metrics");
 
 const authMiddleware = require("./middleware/authMiddleware");
 const internalAuthMiddleware = require("./middleware/internalAuthMiddleware");
@@ -28,6 +33,16 @@ let lastKnownPythonRssMb = null;
 // Trust first proxy (e.g. Render/Nginx) so rate limiters inspect real client IPs
 app.set("trust proxy", 1);
 
+function hasValidHealthSecret(req) {
+  const expected = process.env.HEALTH_READY_SECRET;
+  if (!expected) return true;
+  const provided = req.header("X-Health-Secret") || "";
+  const a = Buffer.from(provided, "utf8");
+  const b = Buffer.from(expected, "utf8");
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
 // Request ID + structured request logging middleware
 app.use((req, res, next) => {
   const startNs = process.hrtime.bigint();
@@ -36,6 +51,7 @@ app.use((req, res, next) => {
   res.setHeader("X-Request-Id", requestId);
 
   res.on("finish", () => {
+    recordHttpStatus(res.statusCode);
     const latencyMs = Number(
       (Number(process.hrtime.bigint() - startNs) / 1e6).toFixed(1)
     );
@@ -101,7 +117,11 @@ const authLimiter = createRateLimiter({
         max: info.max,
         requestId: req.requestId,
       },
-      { severity: "WARNING", remediable: false }
+      {
+        severity: "WARNING",
+        remediable: false,
+        runbookHint: "Inspect client IP activity for brute-force login attempts.",
+      }
     ).catch(() => {});
   },
 });
@@ -121,7 +141,11 @@ const chatLimiter = createRateLimiter({
         max: info.max,
         requestId: req.requestId,
       },
-      { severity: "WARNING", remediable: false }
+      {
+        severity: "WARNING",
+        remediable: false,
+        runbookHint: "Inspect user/IP chat request rate.",
+      }
     ).catch(() => {});
   },
 });
@@ -178,8 +202,7 @@ app.get("/api/health", (req, res) => res.json({ status: "ok" }));
 
 // Deep readiness probe (on-demand / pre-interview checks)
 app.get("/api/health/ready", async (req, res) => {
-  const requiredSecret = process.env.HEALTH_READY_SECRET;
-  if (requiredSecret && req.header("X-Health-Secret") !== requiredSecret) {
+  if (!hasValidHealthSecret(req)) {
     return res.status(401).json({ error: "Unauthorized" });
   }
 
@@ -230,6 +253,27 @@ app.get("/api/health/ready", async (req, res) => {
   return res.status(200).json(payload);
 });
 
+// Zero-dependency rolling metrics snapshot (protected by HEALTH_READY_SECRET when set)
+app.get("/api/metrics", (req, res) => {
+  if (!hasValidHealthSecret(req)) {
+    return res.status(401).json({ error: "Unauthorized" });
+  }
+
+  return res.json({
+    status: "ok",
+    uptimeSec: Math.round(process.uptime()),
+    ...getMetricsSnapshot(),
+    circuitBreaker: chatRoutes.getCircuitBreakerState(),
+    memory: getMemoryStats(),
+    pool: {
+      totalCount: pool.totalCount ?? 0,
+      idleCount: pool.idleCount ?? 0,
+      waitingCount: pool.waitingCount ?? 0,
+    },
+    activeAlerts: getActiveAlerts(),
+  });
+});
+
 app.use("/api/auth", authLimiter, authRoutes);
 
 app.use("/api/chat", authMiddleware, chatLimiter, chatRoutes);
@@ -255,6 +299,7 @@ app.use((err, req, res, _next) => {
     route: req.originalUrl,
     errorType: err?.name || "Error",
     message: err?.message || "Unknown error",
+    stack: err?.stack,
   });
 
   sendCriticalAlert(
@@ -277,7 +322,7 @@ app.use((err, req, res, _next) => {
   return res.status(500).json({ error: "Internal server error." });
 });
 
-function startMemoryWatchdog() {
+function startResourceWatchdog() {
   const parsedWarn = Number(process.env.MEMORY_WARN_MB);
   const warnThresholdMb =
     Number.isFinite(parsedWarn) && parsedWarn > 0 ? parsedWarn : 400;
@@ -310,6 +355,28 @@ function startMemoryWatchdog() {
         warnThresholdMb,
       }).catch(() => {});
     }
+
+    const waitingCount = pool.waitingCount ?? 0;
+    if (waitingCount > 0) {
+      sendCriticalAlert(
+        "postgres_pool_waiting",
+        "PostgreSQL Pool Requests Queued",
+        {
+          waitingCount,
+          totalCount: pool.totalCount ?? 0,
+          idleCount: pool.idleCount ?? 0,
+        },
+        {
+          severity: "WARNING",
+          remediable: false,
+          runbookHint: "Check for slow Neon queries or un-released pool connections.",
+        }
+      ).catch(() => {});
+    } else {
+      resolveAlert("postgres_pool_waiting", "PostgreSQL Pool Queue Cleared", {
+        waitingCount: 0,
+      }).catch(() => {});
+    }
   }, 60000);
 
   if (typeof timer.unref === "function") {
@@ -324,7 +391,7 @@ if (require.main === module) {
     logger.info("backend_started", { port: Number(PORT) || PORT });
   });
 
-  startMemoryWatchdog();
+  startResourceWatchdog();
 
   function shutdown(signal) {
     logger.info("backend_shutdown_initiated", { signal });
@@ -345,6 +412,10 @@ if (require.main === module) {
           process.exit(0);
         });
     });
+
+    if (typeof server.closeIdleConnections === "function") {
+      server.closeIdleConnections();
+    }
   }
 
   process.on("SIGTERM", () => shutdown("SIGTERM"));
@@ -352,7 +423,8 @@ if (require.main === module) {
 
   process.on("unhandledRejection", (reason) => {
     const message = reason instanceof Error ? reason.message : String(reason);
-    logger.error("unhandled_rejection", { message });
+    const stack = reason instanceof Error ? reason.stack : undefined;
+    logger.error("unhandled_rejection", { message, stack });
     sendCriticalAlert(
       "express_unhandled_error",
       "Unhandled Promise Rejection",
@@ -365,6 +437,7 @@ if (require.main === module) {
     logger.fatal("uncaught_exception", {
       errorType: err?.name || "Error",
       message: err?.message || String(err),
+      stack: err?.stack,
     });
     await Promise.race([
       sendCriticalAlert(

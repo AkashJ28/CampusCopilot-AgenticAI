@@ -4,6 +4,7 @@ const axios = require("axios");
 require("dotenv").config();
 const logger = require("../utils/logger");
 const { sendCriticalAlert, resolveAlert } = require("../services/notifier");
+const { recordChatCompletion } = require("../services/metrics");
 
 const NON_REMEDIABLE_LLM_ERRORS = new Set([
   "RateLimitError",
@@ -21,6 +22,48 @@ let dailyUsage = {
   warned80: false,
   blockedAlerted: false,
 };
+
+const circuitBreaker = {
+  consecutiveFailures: 0,
+  openUntil: 0,
+};
+
+function getBreakerConfig() {
+  const threshold = Number(process.env.CIRCUIT_BREAKER_THRESHOLD);
+  const cooldownMs = Number(process.env.CIRCUIT_BREAKER_COOLDOWN_MS);
+  return {
+    threshold: Number.isFinite(threshold) && threshold > 0 ? threshold : 5,
+    cooldownMs:
+      Number.isFinite(cooldownMs) && cooldownMs > 0 ? cooldownMs : 30000,
+  };
+}
+
+function recordBreakerFailure(requestId) {
+  const { threshold, cooldownMs } = getBreakerConfig();
+  circuitBreaker.consecutiveFailures += 1;
+  if (circuitBreaker.consecutiveFailures >= threshold) {
+    circuitBreaker.openUntil = Date.now() + cooldownMs;
+    logger.error("ai_agent_circuit_opened", {
+      requestId,
+      consecutiveFailures: circuitBreaker.consecutiveFailures,
+      cooldownMs,
+    });
+  }
+}
+
+function resetBreaker() {
+  circuitBreaker.consecutiveFailures = 0;
+  circuitBreaker.openUntil = 0;
+}
+
+function getCircuitBreakerState() {
+  const now = Date.now();
+  return {
+    state: circuitBreaker.openUntil > now ? "open" : "closed",
+    consecutiveFailures: circuitBreaker.consecutiveFailures,
+    openRemainingMs: Math.max(0, circuitBreaker.openUntil - now),
+  };
+}
 
 function getDailyUsageState() {
   const today = getUtcDateKey();
@@ -46,6 +89,17 @@ router.post("/", async (req, res) => {
   if (!process.env.AI_AGENT_URL) {
     logger.error("ai_agent_config_missing", { requestId: req.requestId });
     return res.status(500).json({ error: "AI Agent config error." });
+  }
+
+  // Fast-fail if Express -> FastAPI circuit breaker is open
+  if (circuitBreaker.openUntil > Date.now()) {
+    logger.warn("ai_agent_circuit_open", {
+      requestId: req.requestId,
+      retryAfterMs: circuitBreaker.openUntil - Date.now(),
+    });
+    return res.status(503).json({
+      error: "AI service temporarily unavailable. Please try again shortly.",
+    });
   }
 
   // Global daily AI cost cap (bypassed when ENABLE_RATE_LIMIT=false for local benchmarks)
@@ -101,6 +155,7 @@ router.post("/", async (req, res) => {
     }
   }
 
+  const agentStartMs = Date.now();
   try {
     // Build data for Python agent (never log plaintext PII/prompts)
     const agentPayload = {
@@ -135,9 +190,11 @@ router.post("/", async (req, res) => {
       { headers, timeout: 60000 }
     );
 
+    const aiAgentLatencyMs = Date.now() - agentStartMs;
     const metadata = aiAgentResponse.data?.metadata;
 
     if (metadata?.error === true) {
+      recordBreakerFailure(req.requestId);
       const errorType = metadata.error_type || "UnknownAgentError";
       const remediable = !NON_REMEDIABLE_LLM_ERRORS.has(errorType);
 
@@ -145,12 +202,18 @@ router.post("/", async (req, res) => {
         requestId: req.requestId,
         errorType,
         tier: metadata.tier,
+        aiAgentLatencyMs,
       });
 
       sendCriticalAlert(
         "ai_agent_upstream_error",
         "Azure/AI Agent Error",
-        { requestId: req.requestId, errorType, tier: metadata.tier },
+        {
+          requestId: req.requestId,
+          errorType,
+          tier: metadata.tier,
+          aiAgentLatencyMs,
+        },
         {
           severity: "CRITICAL",
           remediable,
@@ -164,6 +227,7 @@ router.post("/", async (req, res) => {
         .json({ error: "AI service encountered an error. Please try again." });
     }
 
+    resetBreaker();
     resolveAlert("ai_agent_upstream_error", "AI Agent Recovered", {
       requestId: req.requestId,
     }).catch(() => {});
@@ -171,10 +235,8 @@ router.post("/", async (req, res) => {
       requestId: req.requestId,
     }).catch(() => {});
 
-    if (
-      typeof metadata?.logic_trace === "string" &&
-      metadata.logic_trace.includes("[SEC_ALERT: ID_MISMATCH_ATTEMPTED]")
-    ) {
+    // Structured security event flag (not spoofable via LLM text)
+    if (metadata?.security_event === "id_mismatch") {
       sendCriticalAlert(
         "security_id_mismatch",
         "Unauthorized ID Access Attempt Blocked",
@@ -191,6 +253,44 @@ router.post("/", async (req, res) => {
       ).catch(() => {});
     }
 
+    recordChatCompletion({
+      latencyMs: aiAgentLatencyMs,
+      tokens: metadata?.token_usage_estimated,
+      costUsd: metadata?.estimated_cost_usd,
+    });
+
+    logger.info("chat_completed", {
+      requestId: req.requestId,
+      userId: user.userId,
+      aiAgentLatencyMs,
+      tier: metadata?.tier,
+      groundingStatus: metadata?.grounding_status,
+      tokenUsageEstimated: metadata?.token_usage_estimated,
+      estimatedCostUsd: metadata?.estimated_cost_usd,
+      escalated: metadata?.escalated,
+    });
+
+    const parsedSlow = Number(process.env.SLOW_CHAT_WARN_MS);
+    const slowWarnMs =
+      Number.isFinite(parsedSlow) && parsedSlow > 0 ? parsedSlow : 15000;
+    if (aiAgentLatencyMs >= slowWarnMs) {
+      sendCriticalAlert(
+        "slow_ai_response",
+        "Slow AI Agent Response",
+        {
+          requestId: req.requestId,
+          aiAgentLatencyMs,
+          thresholdMs: slowWarnMs,
+          tier: metadata?.tier,
+        },
+        {
+          severity: "WARNING",
+          remediable: false,
+          runbookHint: "Check Azure OpenAI latency or Neon query performance.",
+        }
+      ).catch(() => {});
+    }
+
     const finalAnswer = aiAgentResponse.data.response;
 
     return res.json({
@@ -198,16 +298,24 @@ router.post("/", async (req, res) => {
       metadata,
     });
   } catch (err) {
+    recordBreakerFailure(req.requestId);
     const status = err.response?.status || "network";
+    const aiAgentLatencyMs = Date.now() - agentStartMs;
     logger.error("ai_agent_unreachable", {
       requestId: req.requestId,
       status,
+      aiAgentLatencyMs,
       message: err.message,
     });
     sendCriticalAlert(
       "ai_agent_unreachable",
       "Failed to Reach AI Agent",
-      { requestId: req.requestId, status, message: err.message },
+      {
+        requestId: req.requestId,
+        status,
+        aiAgentLatencyMs,
+        message: err.message,
+      },
       {
         severity: "CRITICAL",
         remediable: false,
@@ -220,13 +328,16 @@ router.post("/", async (req, res) => {
   }
 });
 
-router._resetDailyUsageForTests = function _resetDailyUsageForTests() {
+router.getCircuitBreakerState = getCircuitBreakerState;
+
+router._resetForTests = function _resetForTests() {
   dailyUsage = {
     date: getUtcDateKey(),
     count: 0,
     warned80: false,
     blockedAlerted: false,
   };
+  resetBreaker();
 };
 
 module.exports = router;

@@ -6,6 +6,7 @@ const axios = require("axios");
 const express = require("express");
 
 const notifier = require("../services/notifier");
+const metrics = require("../services/metrics");
 const { createRateLimiter } = require("../middleware/rateLimiter");
 const pool = require("../db");
 const chatRouter = require("../routes/chat");
@@ -108,20 +109,36 @@ test("notifier: AlertEnvelope, formats, cooldown, resolveAlert, and HMAC remedia
 
   const remPost = posts.find((p) => p.url === "https://hooks.example.com/remediate");
   assert.ok(remPost);
+  const tsHeader = remPost.config.headers["X-Incident-Timestamp"];
+  assert.ok(tsHeader);
   const expectedSig =
     "sha256=" +
     crypto
       .createHmac("sha256", "super_secret_key")
-      .update(remPost.data)
+      .update(`${tsHeader}.${remPost.data}`)
       .digest("hex");
   assert.equal(remPost.config.headers["X-Incident-Signature"], expectedSig);
 
-  // 4. Verify ALERT_WEBHOOK_FORMAT variants
+  // 4. Verify ALERT_WEBHOOK_FORMAT variants (including Teams AdaptiveCard & Discord 1950 truncation)
   const envSample = remRes.envelope;
   assert.ok(notifier.formatHumanWebhookPayload(envSample, "slack").text);
-  assert.ok(notifier.formatHumanWebhookPayload(envSample, "teams").text);
-  assert.ok(notifier.formatHumanWebhookPayload(envSample, "discord").content);
+  const teamsPayload = notifier.formatHumanWebhookPayload(envSample, "teams");
+  assert.equal(teamsPayload.type, "message");
+  assert.equal(teamsPayload.attachments[0].content.type, "AdaptiveCard");
+
+  const longEnv = { ...envSample, context: { big: "x".repeat(2500) } };
+  const discordPayload = notifier.formatHumanWebhookPayload(longEnv, "discord");
+  assert.ok(discordPayload.content.length <= 1950);
+  assert.ok(discordPayload.content.endsWith("..."));
   assert.deepEqual(notifier.formatHumanWebhookPayload(envSample, "generic"), envSample);
+
+  // 5. Verify REMEDIATION_MAX_PER_HOUR blast-radius cap
+  process.env.REMEDIATION_MAX_PER_HOUR = "1"; // already sent 1 above
+  posts.length = 0;
+  await notifier.sendCriticalAlert("rem_cap_test_2", "Second Bug", {}, { remediable: true });
+  // Human webhook still receives it, remediation webhook is capped
+  assert.equal(posts.filter((p) => p.url === "https://hooks.example.com/remediate").length, 0);
+  assert.equal(posts.filter((p) => p.url === "https://hooks.example.com/human").length, 1);
 });
 
 test("rateLimiter: fires onLimitReached on 429 without breaking response", async (t) => {
@@ -163,21 +180,27 @@ test("chat.js: DAILY_CHAT_LIMIT (80% warn, 100% 429), ENABLE_RATE_LIMIT=false by
   t.after(() => {
     axios.post = origPost;
     process.env = origEnv;
-    chatRouter._resetDailyUsageForTests();
+    chatRouter._resetForTests();
     notifier._resetStateForTests();
+    metrics._resetMetricsForTests();
   });
 
   process.env.AI_AGENT_URL = "http://127.0.0.1:8000";
   process.env.DAILY_CHAT_LIMIT = "5"; // 80% = 4
   process.env.ENABLE_RATE_LIMIT = "true";
+  process.env.CIRCUIT_BREAKER_THRESHOLD = "2";
+  process.env.CIRCUIT_BREAKER_COOLDOWN_MS = "30000";
   delete process.env.ALERT_WEBHOOK_URL;
   delete process.env.REMEDIATION_WEBHOOK_URL;
 
-  chatRouter._resetDailyUsageForTests();
+  chatRouter._resetForTests();
   notifier._resetStateForTests();
+  metrics._resetMetricsForTests();
 
   let agentMode = "ok";
+  let agentCalls = 0;
   axios.post = async () => {
+    agentCalls += 1;
     if (agentMode === "error") {
       return {
         data: {
@@ -192,12 +215,20 @@ test("chat.js: DAILY_CHAT_LIMIT (80% warn, 100% 429), ENABLE_RATE_LIMIT=false by
           response: "ok",
           metadata: {
             tier: "cloud",
-            logic_trace: "Reasoning: [SEC_ALERT: ID_MISMATCH_ATTEMPTED] -> [Action: Summary Generated]",
+            security_event: "id_mismatch",
+            token_usage_estimated: 120,
+            estimated_cost_usd: 0.005,
+            logic_trace: "Reasoning: [ID Overwritten] -> [Action: Summary Generated]",
           },
         },
       };
     }
-    return { data: { response: "hello", metadata: { tier: "cloud" } } };
+    return {
+      data: {
+        response: "hello",
+        metadata: { tier: "cloud", token_usage_estimated: 50, estimated_cost_usd: 0.002 },
+      },
+    };
   };
 
   const testApp = express();
@@ -257,6 +288,31 @@ test("chat.js: DAILY_CHAT_LIMIT (80% warn, 100% 429), ENABLE_RATE_LIMIT=false by
     body: JSON.stringify({ message: "hi" }),
   });
   assert.equal(rBypass.status, 200);
+
+  // Circuit breaker opens after 2 consecutive failures and fails fast with 503
+  agentMode = "error";
+  const cbFail1 = await httpRequest(`${baseUrl}/api/chat`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ message: "hi" }),
+  });
+  assert.equal(cbFail1.status, 502);
+
+  const cbFail2 = await httpRequest(`${baseUrl}/api/chat`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ message: "hi" }),
+  });
+  assert.equal(cbFail2.status, 502);
+  const callsBeforeOpen = agentCalls;
+
+  const cbOpen = await httpRequest(`${baseUrl}/api/chat`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ message: "hi" }),
+  });
+  assert.equal(cbOpen.status, 503);
+  assert.equal(agentCalls, callsBeforeOpen);
 });
 
 test("app: /api/health (DB-free), /api/health/ready (200/503), and global JSON error handlers (400/403)", async (t) => {
@@ -341,4 +397,15 @@ test("app: /api/health (DB-free), /api/health/ready (200/503), and global JSON e
   const mem = getMemoryStats();
   assert.equal(typeof mem.nodeRssMb, "number");
   assert.ok(mem.nodeRssMb > 0);
+
+  // 8. GET /api/metrics protected by HEALTH_READY_SECRET
+  const unauthMetrics = await httpRequest(`${baseUrl}/api/metrics`);
+  assert.equal(unauthMetrics.status, 401);
+  const authMetrics = await httpRequest(`${baseUrl}/api/metrics`, {
+    headers: { "X-Health-Secret": "my-health-secret" },
+  });
+  assert.equal(authMetrics.status, 200);
+  assert.equal(authMetrics.json.status, "ok");
+  assert.ok(authMetrics.json.http.last5Min.total > 0);
+  assert.ok(authMetrics.json.circuitBreaker);
 });

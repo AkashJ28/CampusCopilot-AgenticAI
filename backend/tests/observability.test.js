@@ -414,7 +414,7 @@ test("app: /api/health (DB-free), /api/health/ready (200/503), and global JSON e
   assert.equal(unauthOps.status, 401);
   const authOps = await httpRequest(`${baseUrl}/ops?secret=my-health-secret`);
   assert.equal(authOps.status, 200);
-  assert.ok(authOps.text.includes("Campus Copilot — Live Telemetry"));
+  assert.ok(authOps.text.includes("Campus Copilot — SOC Telemetry Console"));
 
   // 10. GET /api/telemetry/stream (SSE) protected and streams initial snapshot
   const unauthStream = await httpRequest(`${baseUrl}/api/telemetry/stream`);
@@ -431,21 +431,35 @@ test("app: /api/health (DB-free), /api/health/ready (200/503), and global JSON e
   await reader.cancel();
 });
 
-test("metrics: percentile math (p50/p95) and bounded buffers", () => {
+test("metrics: percentile math (p50/p95), 200-event cap, timeline, and security counters", () => {
   metrics._resetMetricsForTests();
+  metrics.recordHttpStatus(403, 12);
+  metrics.recordHttpStatus(200, 25);
   for (let i = 1; i <= 100; i++) {
     metrics.recordChatCompletion({ latencyMs: i * 10, tokens: 10, costUsd: 0.001 });
   }
-  for (let i = 1; i <= 60; i++) {
+  for (let i = 1; i <= 220; i++) {
     metrics.recordTelemetryEvent({ timestamp: "t", level: "INFO", event: `ev_${i}` });
   }
+  metrics.recordTelemetryEvent({ timestamp: "t", level: "WARN", event: "auth_login_failed" });
+  metrics.recordTelemetryEvent({
+    timestamp: "t",
+    level: "WARN",
+    event: "alert_firing",
+    envelope: { alertKey: "rate_limit_burst" },
+  });
+
   const snap = metrics.getMetricsSnapshot();
   assert.equal(snap.chatLatencyMs.samples, 100);
   assert.equal(snap.chatLatencyMs.p50, 500);
   assert.equal(snap.chatLatencyMs.p95, 950);
   assert.equal(snap.dailyAiUsage.requests, 100);
   assert.equal(snap.dailyAiUsage.tokenUsageEstimated, 1000);
-  assert.equal(snap.recentEvents.length, 50);
-  assert.equal(snap.recentEvents[0].event, "ev_60");
+  assert.equal(snap.recentEvents.length, 200);
+  assert.equal(snap.recentEvents[0].envelope.alertKey, "rate_limit_burst");
+  assert.equal(snap.timeline.length, 30);
+  assert.equal(snap.security.corsRejections, 1);
+  assert.equal(snap.security.authFailures, 1);
+  assert.equal(snap.security.rateLimitBursts, 1);
   metrics._resetMetricsForTests();
 });

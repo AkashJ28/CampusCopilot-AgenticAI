@@ -3,269 +3,790 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Campus Copilot — Live Telemetry</title>
+  <title>Campus Copilot — SOC Telemetry Console</title>
   <style>
     :root {
-      --bg: #090d16;
-      --card: #111827;
-      --border: #1f2937;
-      --text: #e5e7eb;
-      --muted: #9ca3af;
+      --bg: #050811;
+      --surface: #0b1120;
+      --card: #11192c;
+      --card-hover: #17223b;
+      --border: #1e293b;
+      --text: #e2e8f0;
+      --muted: #94a3b8;
       --ok: #10b981;
       --warn: #f59e0b;
       --err: #ef4444;
-      --info: #3b82f6;
+      --info: #38bdf8;
+      --accent: #818cf8;
     }
     * { box-sizing: border-box; }
     body {
       margin: 0;
-      padding: 20px;
+      padding: 16px 20px 28px;
       font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
-      background: var(--bg);
+      background: radial-gradient(circle at top right, #0f172a, var(--bg) 55%);
       color: var(--text);
+      min-height: 100vh;
     }
-    header {
+    .topbar {
       display: flex;
       flex-wrap: wrap;
       justify-content: space-between;
       align-items: center;
       gap: 12px;
-      margin-bottom: 18px;
-      padding-bottom: 12px;
-      border-bottom: 1px solid var(--border);
+      padding: 12px 16px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      margin-bottom: 14px;
     }
-    h1 { font-size: 1.25rem; margin: 0; }
-    .status-pill {
+    .brand { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+    .brand h1 { margin: 0; font-size: 1.1rem; letter-spacing: 0.02em; }
+    .posture {
+      font-size: 0.72rem;
+      font-weight: 700;
+      padding: 4px 10px;
+      border-radius: 999px;
+      letter-spacing: 0.06em;
+      border: 1px solid transparent;
+    }
+    .posture-nominal { background: rgba(16,185,129,0.12); color: var(--ok); border-color: rgba(16,185,129,0.35); }
+    .posture-elevated { background: rgba(245,158,11,0.12); color: var(--warn); border-color: rgba(245,158,11,0.35); }
+    .posture-incident { background: rgba(239,68,68,0.15); color: var(--err); border-color: rgba(239,68,68,0.45); }
+    .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    .btn {
+      background: var(--card);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 6px 11px;
+      font-size: 0.78rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.15s, border-color 0.15s;
+    }
+    .btn:hover { background: var(--card-hover); border-color: #334155; }
+    .btn-primary { border-color: rgba(129,140,248,0.45); color: #c7d2fe; }
+    .pill {
       display: inline-flex;
       align-items: center;
-      gap: 8px;
-      padding: 6px 12px;
+      gap: 7px;
+      padding: 5px 11px;
       border-radius: 999px;
-      font-size: 0.85rem;
+      font-size: 0.76rem;
+      font-weight: 600;
       background: var(--card);
       border: 1px solid var(--border);
     }
-    .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--warn); }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--warn); }
     .dot.live { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
+    .dot.paused { background: var(--warn); }
     .dot.off { background: var(--err); }
+
     .grid {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
-      gap: 14px;
-      margin-bottom: 18px;
+      grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+      gap: 12px;
+      margin-bottom: 14px;
     }
     .card {
       background: var(--card);
       border: 1px solid var(--border);
-      border-radius: 10px;
+      border-radius: 12px;
       padding: 14px;
     }
-    .label { color: var(--muted); font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.04em; }
-    .value { font-size: 1.5rem; font-weight: 700; margin: 6px 0 4px; }
-    .sub { color: var(--muted); font-size: 0.82rem; }
-    .bar-bg {
-      height: 6px;
-      background: #1f2937;
-      border-radius: 999px;
-      overflow: hidden;
-      margin-top: 8px;
+    .card-wide { grid-column: span 2; }
+    @media (max-width: 900px) { .card-wide { grid-column: span 1; } }
+    .label {
+      color: var(--muted);
+      font-size: 0.72rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
     }
-    .bar-fill { height: 100%; background: var(--ok); width: 0%; transition: width 0.3s ease; }
-    .section-title { font-size: 0.95rem; font-weight: 600; margin: 0 0 10px; }
-    .feed {
-      background: #060910;
+    .val { font-size: 1.45rem; font-weight: 700; margin: 6px 0 4px; }
+    .sub { color: var(--muted); font-size: 0.78rem; line-height: 1.4; }
+    .bar-bg { height: 6px; background: #1e293b; border-radius: 999px; overflow: hidden; margin-top: 8px; }
+    .bar-fill { height: 100%; width: 0%; background: var(--ok); transition: width 0.3s ease; }
+
+    .sec-grid {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 6px 12px;
+      margin-top: 8px;
+      font-size: 0.78rem;
+    }
+    .sec-item { display: flex; justify-content: space-between; padding: 3px 0; border-bottom: 1px dashed #1e293b; }
+    .sec-num { font-weight: 700; font-family: ui-monospace, monospace; }
+
+    .chart-wrap { height: 74px; margin-top: 8px; display: flex; align-items: flex-end; }
+    svg#traffic-svg { width: 100%; height: 100%; display: block; }
+
+    .incidents-box {
+      background: var(--surface);
       border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 12px;
-      max-height: 440px;
+      border-radius: 12px;
+      padding: 10px 14px;
+      margin-bottom: 14px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+    }
+    .inc-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 5px 10px;
+      border-radius: 8px;
+      font-size: 0.78rem;
+      background: rgba(239,68,68,0.12);
+      border: 1px solid rgba(239,68,68,0.4);
+      color: #fecaca;
+    }
+    .inc-chip.warn {
+      background: rgba(245,158,11,0.12);
+      border-color: rgba(245,158,11,0.4);
+      color: #fde68a;
+    }
+
+    .explorer {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      overflow: hidden;
+    }
+    .toolbar {
+      padding: 12px 14px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .toolbar-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .filter-group { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+    .chip {
+      background: var(--card);
+      color: var(--muted);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      padding: 4px 10px;
+      font-size: 0.75rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .chip.active {
+      background: rgba(129,140,248,0.18);
+      color: #e0e7ff;
+      border-color: var(--accent);
+    }
+    .search-box {
+      display: flex;
+      gap: 6px;
+      flex: 1;
+      min-width: 240px;
+      max-width: 480px;
+    }
+    input.search, select.filter-select {
+      background: #060a14;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 6px 10px;
+      font-size: 0.8rem;
+      outline: none;
+    }
+    input.search { width: 100%; }
+    input.search:focus, select.filter-select:focus { border-color: var(--accent); }
+
+    .split {
+      display: grid;
+      grid-template-columns: 1fr 370px;
+      min-height: 430px;
+    }
+    @media (max-width: 1024px) { .split { grid-template-columns: 1fr; } }
+
+    .feed {
+      max-height: 480px;
       overflow-y: auto;
       font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-      font-size: 0.8rem;
+      font-size: 0.77rem;
+      background: #060912;
     }
     .row {
       display: grid;
-      grid-template-columns: 95px 68px 190px 1fr;
-      gap: 10px;
-      padding: 6px 4px;
-      border-bottom: 1px solid #131a29;
-      align-items: baseline;
+      grid-template-columns: 88px 60px 185px 110px 1fr;
+      gap: 8px;
+      padding: 7px 12px;
+      border-bottom: 1px solid #111827;
+      align-items: center;
+      cursor: pointer;
     }
-    .row:last-child { border-bottom: none; }
+    .row:hover { background: #0f172a; }
+    .row.selected { background: rgba(129,140,248,0.14); border-left: 3px solid var(--accent); }
+    @media (max-width: 780px) { .row { grid-template-columns: 1fr; gap: 3px; } }
     .lvl { font-weight: 700; }
     .lvl-INFO { color: var(--info); }
     .lvl-WARN { color: var(--warn); }
     .lvl-ERROR, .lvl-FATAL { color: var(--err); }
-    .evt { color: #c4b5fd; word-break: break-all; }
-    .meta { color: var(--muted); word-break: break-all; }
-    @media (max-width: 720px) {
-      .row { grid-template-columns: 1fr; gap: 2px; }
+    .evt { color: #c4b5fd; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .req-tag {
+      color: #7dd3fc;
+      background: rgba(56,189,248,0.1);
+      border: 1px solid rgba(56,189,248,0.25);
+      border-radius: 5px;
+      padding: 1px 5px;
+      font-size: 0.71rem;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
     }
+    .req-tag:hover { border-color: var(--info); }
+    .meta { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+    .inspector {
+      border-left: 1px solid var(--border);
+      background: #080d1a;
+      padding: 12px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      max-height: 480px;
+    }
+    @media (max-width: 1024px) {
+      .inspector { border-left: none; border-top: 1px solid var(--border); max-height: 320px; }
+    }
+    .inspector pre {
+      margin: 0;
+      padding: 10px;
+      background: #04070e;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      overflow: auto;
+      font-size: 0.75rem;
+      line-height: 1.45;
+      color: #cbd5e1;
+      flex: 1;
+    }
+    .empty { padding: 28px; text-align: center; color: var(--muted); font-size: 0.85rem; }
   </style>
 </head>
 <body>
-  <header>
-    <div>
-      <h1>Campus Copilot — Live Telemetry</h1>
-      <div class="sub" id="uptime">Connecting to SSE stream...</div>
+  <header class="topbar">
+    <div class="brand">
+      <h1>Campus Copilot — SOC Telemetry</h1>
+      <span class="posture posture-nominal" id="posture-badge">POSTURE: NOMINAL</span>
+      <span class="sub" id="uptime">Connecting...</span>
     </div>
-    <div class="status-pill">
-      <span class="dot" id="conn-dot"></span>
-      <span id="conn-text">Connecting...</span>
+    <div class="controls">
+      <button class="btn btn-primary" id="btn-ready">Run Readiness Check</button>
+      <button class="btn" id="btn-pause">Pause Stream</button>
+      <button class="btn" id="btn-export">Export JSON</button>
+      <button class="btn" id="btn-clear">Clear View</button>
+      <div class="pill">
+        <span class="dot" id="conn-dot"></span>
+        <span id="conn-text">Connecting</span>
+      </div>
     </div>
   </header>
 
   <section class="grid">
+    <div class="card card-wide">
+      <div class="label">
+        <span>HTTP Traffic Timeline (5 Min / 10s Buckets)</span>
+        <span id="http-5m-summary">0 reqs</span>
+      </div>
+      <div class="chart-wrap">
+        <svg id="traffic-svg" viewBox="0 0 300 70" preserveAspectRatio="none"></svg>
+      </div>
+      <div class="sub" id="http-1h-summary">1h Total: 0 | 2xx: 0 | 4xx: 0 | 5xx: 0</div>
+    </div>
+
     <div class="card">
-      <div class="label">Container RAM (512 MB Cap)</div>
-      <div class="value" id="ram-val">-- MB</div>
+      <div class="label"><span>Security Signals</span><span>Session</span></div>
+      <div class="sec-grid">
+        <div class="sec-item"><span>Auth Failures</span><span class="sec-num" id="sec-auth">0</span></div>
+        <div class="sec-item"><span>Rate Bursts</span><span class="sec-num" id="sec-rate">0</span></div>
+        <div class="sec-item"><span>ID Spoofs</span><span class="sec-num" id="sec-id">0</span></div>
+        <div class="sec-item"><span>CORS 403</span><span class="sec-num" id="sec-cors">0</span></div>
+        <div class="sec-item"><span>AI/Upstream Err</span><span class="sec-num" id="sec-up">0</span></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="label"><span>Container RAM (512 MB)</span><span id="ram-pct">0%</span></div>
+      <div class="val" id="ram-val">-- MB</div>
       <div class="sub" id="ram-sub">Node RSS: -- MB</div>
       <div class="bar-bg"><div class="bar-fill" id="ram-bar"></div></div>
     </div>
+
     <div class="card">
-      <div class="label">HTTP Traffic (Last 5 Min)</div>
-      <div class="value" id="http-val">--</div>
-      <div class="sub" id="http-sub">2xx: 0 | 4xx: 0 | 5xx: 0</div>
+      <div class="label"><span>AI Cost & Latency</span><span id="ai-cap-pct">0% cap</span></div>
+      <div class="val" id="ai-val">0 / 150</div>
+      <div class="sub" id="ai-sub">0 tokens | $0.0000 | p50: --ms | p95: --ms</div>
+      <div class="bar-bg"><div class="bar-fill" id="ai-bar"></div></div>
     </div>
+
     <div class="card">
-      <div class="label">AI Chat Latency</div>
-      <div class="value" id="lat-val">-- ms</div>
-      <div class="sub" id="lat-sub">p95: -- ms (0 samples)</div>
-    </div>
-    <div class="card">
-      <div class="label">Daily AI Usage & Cost</div>
-      <div class="value" id="ai-val">0 reqs</div>
-      <div class="sub" id="ai-sub">0 tokens | $0.0000</div>
-    </div>
-    <div class="card">
-      <div class="label">Circuit Breaker & DB Pool</div>
-      <div class="value" id="cb-val">closed</div>
+      <div class="label"><span>Breaker, DB Pool & Readiness</span></div>
+      <div class="val" id="cb-val">CLOSED</div>
       <div class="sub" id="pool-sub">Pool: 0 total / 0 idle / 0 waiting</div>
-    </div>
-    <div class="card">
-      <div class="label">Active Alerts</div>
-      <div class="value" id="alert-val">0</div>
-      <div class="sub" id="alert-sub">All systems nominal</div>
+      <div class="sub" id="ready-sub">Readiness: Click "Run Readiness Check"</div>
     </div>
   </section>
 
-  <section class="card">
-    <div class="section-title">Live Structured Event Stream (Latest 50)</div>
-    <div class="feed" id="feed"></div>
+  <section class="incidents-box" id="incidents-box">
+    <span class="label">Active Incidents:</span>
+    <span class="sub" id="incidents-empty">0 active incidents — all systems nominal</span>
+  </section>
+
+  <section class="explorer">
+    <div class="toolbar">
+      <div class="toolbar-row">
+        <div class="filter-group" id="level-filters">
+          <button class="chip active" data-level="ALL">ALL (<span id="cnt-all">0</span>)</button>
+          <button class="chip" data-level="INFO">INFO (<span id="cnt-info">0</span>)</button>
+          <button class="chip" data-level="WARN">WARN (<span id="cnt-warn">0</span>)</button>
+          <button class="chip" data-level="ERROR">ERROR (<span id="cnt-error">0</span>)</button>
+        </div>
+        <div class="filter-group" id="cat-filters">
+          <button class="chip active" data-cat="ALL">All Categories</button>
+          <button class="chip" data-cat="SECURITY">Security & Auth</button>
+          <button class="chip" data-cat="AI">AI / LLM</button>
+          <button class="chip" data-cat="ALERTS">Alerts</button>
+          <button class="chip" data-cat="HTTP">HTTP</button>
+        </div>
+      </div>
+      <div class="toolbar-row">
+        <div class="search-box">
+          <input class="search" id="search-input" type="text" placeholder="Filter by requestId, event, userId, path, statusCode..." />
+          <button class="btn" id="btn-reset-filters">Reset</button>
+        </div>
+        <div class="filter-group">
+          <select class="filter-select" id="status-filter">
+            <option value="ALL">All HTTP Statuses</option>
+            <option value="2xx">2xx Success</option>
+            <option value="4xx">4xx Client / Auth</option>
+            <option value="5xx">5xx Server Errors</option>
+          </select>
+          <span class="sub" id="shown-count">Showing 0 events</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="split">
+      <div class="feed" id="feed"></div>
+      <aside class="inspector">
+        <div class="toolbar-row">
+          <span class="label">Event Inspector</span>
+          <div class="filter-group">
+            <button class="btn" id="btn-trace-req" disabled>Filter RequestId</button>
+            <button class="btn" id="btn-copy-json" disabled>Copy JSON</button>
+          </div>
+        </div>
+        <pre id="inspector-json">Click any log row to inspect full structured JSON payload.</pre>
+      </aside>
+    </div>
   </section>
 
   <script>
     const params = new URLSearchParams(window.location.search);
     const secret = params.get("secret");
-    const streamUrl = secret
-      ? `/api/telemetry/stream?secret=${encodeURIComponent(secret)}`
-      : "/api/telemetry/stream";
+    const withSecret = (path) =>
+      secret ? `${path}?secret=${encodeURIComponent(secret)}` : path;
 
+    let allEvents = [];
+    let latestSnapshot = null;
+    let selectedEvent = null;
+    let isPaused = false;
+    let activeLevel = "ALL";
+    let activeCategory = "ALL";
+    let activeStatus = "ALL";
+    let searchQuery = "";
+
+    const feedEl = document.getElementById("feed");
     const connDot = document.getElementById("conn-dot");
     const connText = document.getElementById("conn-text");
-    const feedEl = document.getElementById("feed");
+
+    function classifyCategory(entry) {
+      const ev = entry.event || "";
+      if (ev.startsWith("auth_") || ev.includes("security") || entry.envelope?.alertKey === "rate_limit_burst" || entry.envelope?.alertKey === "security_id_mismatch") {
+        return "SECURITY";
+      }
+      if (ev.startsWith("chat_") || ev.startsWith("ai_agent") || entry.envelope?.alertKey?.startsWith("ai_")) {
+        return "AI";
+      }
+      if (ev.startsWith("alert_") || ev.includes("remediation")) {
+        return "ALERTS";
+      }
+      if (ev === "http_request") return "HTTP";
+      return "OTHER";
+    }
+
+    function matchesFilters(entry) {
+      if (activeLevel !== "ALL") {
+        if (activeLevel === "ERROR") {
+          if (entry.level !== "ERROR" && entry.level !== "FATAL") return false;
+        } else if (entry.level !== activeLevel) {
+          return false;
+        }
+      }
+      if (activeCategory !== "ALL" && classifyCategory(entry) !== activeCategory) {
+        return false;
+      }
+      if (activeStatus !== "ALL") {
+        const code = Number(entry.statusCode);
+        if (!Number.isFinite(code)) return false;
+        if (activeStatus === "2xx" && (code < 200 || code >= 300)) return false;
+        if (activeStatus === "4xx" && (code < 400 || code >= 500)) return false;
+        if (activeStatus === "5xx" && code < 500) return false;
+      }
+      if (searchQuery) {
+        const hay = JSON.stringify(entry).toLowerCase();
+        if (!hay.includes(searchQuery)) return false;
+      }
+      return true;
+    }
+
+    function updateLevelCounts() {
+      let info = 0, warn = 0, err = 0;
+      for (const e of allEvents) {
+        if (e.level === "INFO") info++;
+        else if (e.level === "WARN") warn++;
+        else if (e.level === "ERROR" || e.level === "FATAL") err++;
+      }
+      document.getElementById("cnt-all").textContent = allEvents.length;
+      document.getElementById("cnt-info").textContent = info;
+      document.getElementById("cnt-warn").textContent = warn;
+      document.getElementById("cnt-error").textContent = err;
+    }
+
+    function getEntryRequestId(entry) {
+      return entry.requestId || entry.envelope?.context?.requestId || "-";
+    }
+
+    function renderFeed() {
+      updateLevelCounts();
+      const filtered = allEvents.filter(matchesFilters);
+      document.getElementById("shown-count").textContent =
+        `Showing ${filtered.length} of ${allEvents.length} events`;
+
+      feedEl.innerHTML = "";
+      if (filtered.length === 0) {
+        const empty = document.createElement("div");
+        empty.className = "empty";
+        empty.textContent = "No events match current SOC filters.";
+        feedEl.appendChild(empty);
+        return;
+      }
+
+      for (const entry of filtered) {
+        const row = document.createElement("div");
+        row.className = "row" + (selectedEvent === entry ? " selected" : "");
+
+        const ts = document.createElement("span");
+        ts.className = "meta";
+        ts.textContent = (entry.timestamp || "").slice(11, 23);
+
+        const lvl = document.createElement("span");
+        lvl.className = `lvl lvl-${entry.level}`;
+        lvl.textContent = entry.level || "INFO";
+
+        const evt = document.createElement("span");
+        evt.className = "evt";
+        evt.textContent = entry.event || "-";
+
+        const reqId = getEntryRequestId(entry);
+        const reqEl = document.createElement("span");
+        reqEl.className = "req-tag";
+        reqEl.textContent = reqId === "-" ? "-" : reqId.slice(0, 12);
+        reqEl.title = reqId !== "-" ? `Click to trace ${reqId}` : "";
+        reqEl.addEventListener("click", (ev) => {
+          if (reqId !== "-") {
+            ev.stopPropagation();
+            searchQuery = reqId.toLowerCase();
+            document.getElementById("search-input").value = reqId;
+            renderFeed();
+          }
+        });
+
+        const { timestamp, level, service, event, requestId, ...rest } = entry;
+        const meta = document.createElement("span");
+        meta.className = "meta";
+        meta.textContent = JSON.stringify(rest);
+
+        row.append(ts, lvl, evt, reqEl, meta);
+        row.addEventListener("click", () => selectEvent(entry));
+        feedEl.appendChild(row);
+      }
+    }
+
+    function selectEvent(entry) {
+      selectedEvent = entry;
+      document.getElementById("inspector-json").textContent = JSON.stringify(entry, null, 2);
+      const reqId = getEntryRequestId(entry);
+      const traceBtn = document.getElementById("btn-trace-req");
+      traceBtn.disabled = reqId === "-";
+      traceBtn.dataset.reqId = reqId;
+      document.getElementById("btn-copy-json").disabled = false;
+      renderFeed();
+    }
+
+    function renderTimeline(buckets) {
+      const svg = document.getElementById("traffic-svg");
+      svg.innerHTML = "";
+      if (!Array.isArray(buckets) || buckets.length === 0) return;
+
+      const maxVal = Math.max(1, ...buckets.map((b) => b.total || 0));
+      const barW = 300 / buckets.length;
+
+      buckets.forEach((b, i) => {
+        const x = i * barW + 1;
+        const w = Math.max(2, barW - 2);
+        let yCursor = 68;
+
+        const segments = [
+          { val: b.ok2xx || 0, color: "#10b981" },
+          { val: b.warn4xx || 0, color: "#f59e0b" },
+          { val: b.err5xx || 0, color: "#ef4444" },
+        ];
+
+        for (const seg of segments) {
+          if (seg.val <= 0) continue;
+          const h = Math.max(2, (seg.val / maxVal) * 62);
+          yCursor -= h;
+          const rect = document.createElementNS("http://www.w3.org/2000/svg", "rect");
+          rect.setAttribute("x", String(x));
+          rect.setAttribute("y", String(Math.max(2, yCursor)));
+          rect.setAttribute("width", String(w));
+          rect.setAttribute("height", String(h));
+          rect.setAttribute("rx", "1");
+          rect.setAttribute("fill", seg.color);
+          svg.appendChild(rect);
+        }
+      });
+    }
 
     function renderSnapshot(data) {
+      latestSnapshot = data;
       document.getElementById("uptime").textContent =
-        `Uptime: ${data.uptimeSec}s | Date: ${data.dailyAiUsage?.date || "-"}`;
+        `Uptime: ${data.uptimeSec}s | UTC: ${data.dailyAiUsage?.date || "-"}`;
+
+      const alerts = data.activeAlerts || [];
+      const cb = data.circuitBreaker || {};
+      const h5 = data.http?.last5Min || {};
+      const h1h = data.http?.last1Hour || {};
+
+      // Posture badge
+      const postureEl = document.getElementById("posture-badge");
+      const hasCritical = alerts.some((a) => a.severity === "CRITICAL") || cb.state === "open";
+      const hasWarning = alerts.length > 0 || (h5["5xx"] || 0) > 0 || (data.security?.rateLimitBursts || 0) > 0;
+      if (hasCritical) {
+        postureEl.className = "posture posture-incident";
+        postureEl.textContent = "POSTURE: INCIDENT ACTIVE";
+      } else if (hasWarning) {
+        postureEl.className = "posture posture-elevated";
+        postureEl.textContent = "POSTURE: ELEVATED";
+      } else {
+        postureEl.className = "posture posture-nominal";
+        postureEl.textContent = "POSTURE: NOMINAL";
+      }
+
+      document.getElementById("http-5m-summary").textContent =
+        `5m: ${h5.total || 0} reqs (2xx: ${h5["2xx"] || 0}, 4xx: ${h5["4xx"] || 0}, 5xx: ${h5["5xx"] || 0})`;
+      document.getElementById("http-1h-summary").textContent =
+        `1h Total: ${h1h.total || 0} | 2xx: ${h1h["2xx"] || 0} | 4xx: ${h1h["4xx"] || 0} | 5xx: ${h1h["5xx"] || 0}`;
+      renderTimeline(data.timeline || []);
+
+      const sec = data.security || {};
+      document.getElementById("sec-auth").textContent = sec.authFailures || 0;
+      document.getElementById("sec-rate").textContent = sec.rateLimitBursts || 0;
+      document.getElementById("sec-id").textContent = sec.idMismatchBlocks || 0;
+      document.getElementById("sec-cors").textContent = sec.corsRejections || 0;
+      document.getElementById("sec-up").textContent = sec.upstreamErrors || 0;
 
       const mem = data.memory || {};
       const used = mem.containerUsedMb ?? mem.nodeRssMb ?? 0;
       const limit = mem.containerLimitMb || 512;
-      const pct = Math.min(100, Math.round((used / limit) * 100));
+      const ramPct = Math.min(100, Math.round((used / limit) * 100));
       document.getElementById("ram-val").textContent = `${used} MB`;
-      document.getElementById("ram-sub").textContent =
-        `Node RSS: ${mem.nodeRssMb ?? "-"} MB | Limit: ${limit} MB`;
+      document.getElementById("ram-pct").textContent = `${ramPct}%`;
+      document.getElementById("ram-sub").textContent = `Node RSS: ${mem.nodeRssMb ?? "-"} MB | Limit: ${limit} MB`;
       const ramBar = document.getElementById("ram-bar");
-      ramBar.style.width = `${pct}%`;
-      ramBar.style.background = pct >= 78 ? "var(--err)" : pct >= 60 ? "var(--warn)" : "var(--ok)";
-
-      const h5 = data.http?.last5Min || {};
-      document.getElementById("http-val").textContent = `${h5.total || 0} reqs`;
-      document.getElementById("http-sub").textContent =
-        `2xx: ${h5["2xx"] || 0} | 4xx: ${h5["4xx"] || 0} | 5xx: ${h5["5xx"] || 0}`;
-
-      const lat = data.chatLatencyMs || {};
-      document.getElementById("lat-val").textContent =
-        lat.p50 !== null && lat.p50 !== undefined ? `${lat.p50} ms (p50)` : "-- ms";
-      document.getElementById("lat-sub").textContent =
-        `p95: ${lat.p95 ?? "--"} ms (${lat.samples || 0} samples)`;
+      ramBar.style.width = `${ramPct}%`;
+      ramBar.style.background = ramPct >= 78 ? "var(--err)" : ramPct >= 60 ? "var(--warn)" : "var(--ok)";
 
       const ai = data.dailyAiUsage || {};
-      document.getElementById("ai-val").textContent = `${ai.requests || 0} reqs`;
+      const lat = data.chatLatencyMs || {};
+      const aiLim = ai.limit || 150;
+      const aiPct = Math.min(100, Math.round(((ai.requests || 0) / aiLim) * 100));
+      document.getElementById("ai-val").textContent = `${ai.requests || 0} / ${aiLim}`;
+      document.getElementById("ai-cap-pct").textContent = `${aiPct}% cap`;
       document.getElementById("ai-sub").textContent =
-        `${ai.tokenUsageEstimated || 0} tokens | $${Number(ai.estimatedCostUsd || 0).toFixed(4)}`;
+        `${ai.tokenUsageEstimated || 0} tok | $${Number(ai.estimatedCostUsd || 0).toFixed(4)} | p50: ${lat.p50 ?? "--"}ms | p95: ${lat.p95 ?? "--"}ms`;
+      const aiBar = document.getElementById("ai-bar");
+      aiBar.style.width = `${aiPct}%`;
+      aiBar.style.background = aiPct >= 95 ? "var(--err)" : aiPct >= 80 ? "var(--warn)" : "var(--info)";
 
-      const cb = data.circuitBreaker || {};
       const cbEl = document.getElementById("cb-val");
-      cbEl.textContent = cb.state || "closed";
+      cbEl.textContent = (cb.state || "closed").toUpperCase();
       cbEl.style.color = cb.state === "open" ? "var(--err)" : cb.state === "half_open" ? "var(--warn)" : "var(--ok)";
       const pool = data.pool || {};
       document.getElementById("pool-sub").textContent =
         `Pool: ${pool.totalCount || 0} total / ${pool.idleCount || 0} idle / ${pool.waitingCount || 0} waiting`;
 
-      const alerts = data.activeAlerts || [];
-      const alertEl = document.getElementById("alert-val");
-      alertEl.textContent = String(alerts.length);
-      alertEl.style.color = alerts.length > 0 ? "var(--err)" : "var(--ok)";
-      document.getElementById("alert-sub").textContent =
-        alerts.length > 0 ? alerts.map((a) => a.alertKey).join(", ") : "All systems nominal";
-    }
-
-    function buildRow(entry) {
-      const row = document.createElement("div");
-      row.className = "row";
-      const ts = (entry.timestamp || "").slice(11, 23);
-      const { timestamp, level, service, event, ...rest } = entry;
-
-      const c1 = document.createElement("span");
-      c1.className = "meta";
-      c1.textContent = ts;
-
-      const c2 = document.createElement("span");
-      c2.className = `lvl lvl-${level}`;
-      c2.textContent = level || "INFO";
-
-      const c3 = document.createElement("span");
-      c3.className = "evt";
-      c3.textContent = event || "-";
-
-      const c4 = document.createElement("span");
-      c4.className = "meta";
-      c4.textContent = JSON.stringify(rest);
-
-      row.append(c1, c2, c3, c4);
-      return row;
-    }
-
-    function renderFeed(events) {
-      feedEl.innerHTML = "";
-      for (const entry of events || []) {
-        feedEl.appendChild(buildRow(entry));
+      // Active incidents
+      const incBox = document.getElementById("incidents-box");
+      while (incBox.children.length > 1) {
+        incBox.removeChild(incBox.lastChild);
+      }
+      if (alerts.length === 0) {
+        const empty = document.createElement("span");
+        empty.className = "sub";
+        empty.textContent = "0 active incidents — all systems nominal";
+        incBox.appendChild(empty);
+      } else {
+        for (const a of alerts) {
+          const chip = document.createElement("span");
+          chip.className = "inc-chip" + (a.severity === "WARNING" ? " warn" : "");
+          chip.textContent = `[${a.severity}] ${a.alertKey}: ${a.title} (remediable=${a.remediable})`;
+          incBox.appendChild(chip);
+        }
       }
     }
 
-    const es = new EventSource(streamUrl);
+    // Toolbar interactions
+    document.querySelectorAll("#level-filters .chip").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll("#level-filters .chip").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        activeLevel = btn.dataset.level;
+        renderFeed();
+      });
+    });
+
+    document.querySelectorAll("#cat-filters .chip").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll("#cat-filters .chip").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        activeCategory = btn.dataset.cat;
+        renderFeed();
+      });
+    });
+
+    document.getElementById("status-filter").addEventListener("change", (ev) => {
+      activeStatus = ev.target.value;
+      renderFeed();
+    });
+
+    document.getElementById("search-input").addEventListener("input", (ev) => {
+      searchQuery = ev.target.value.trim().toLowerCase();
+      renderFeed();
+    });
+
+    document.getElementById("btn-reset-filters").addEventListener("click", () => {
+      activeLevel = "ALL";
+      activeCategory = "ALL";
+      activeStatus = "ALL";
+      searchQuery = "";
+      document.getElementById("search-input").value = "";
+      document.getElementById("status-filter").value = "ALL";
+      document.querySelectorAll("#level-filters .chip").forEach((b, i) => b.classList.toggle("active", i === 0));
+      document.querySelectorAll("#cat-filters .chip").forEach((b, i) => b.classList.toggle("active", i === 0));
+      renderFeed();
+    });
+
+    document.getElementById("btn-pause").addEventListener("click", (ev) => {
+      isPaused = !isPaused;
+      ev.target.textContent = isPaused ? "Resume Stream" : "Pause Stream";
+      connDot.className = isPaused ? "dot paused" : "dot live";
+      connText.textContent = isPaused ? "Paused" : "Live (SSE)";
+    });
+
+    document.getElementById("btn-clear").addEventListener("click", () => {
+      allEvents = [];
+      selectedEvent = null;
+      document.getElementById("inspector-json").textContent = "View cleared. Waiting for new events...";
+      renderFeed();
+    });
+
+    document.getElementById("btn-export").addEventListener("click", () => {
+      const exportObj = { exportedAt: new Date().toISOString(), snapshot: latestSnapshot, events: allEvents };
+      const blob = new Blob([JSON.stringify(exportObj, null, 2)], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `campus-copilot-soc-${Date.now()}.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+    });
+
+    document.getElementById("btn-trace-req").addEventListener("click", (ev) => {
+      const reqId = ev.target.dataset.reqId;
+      if (!reqId || reqId === "-") return;
+      searchQuery = reqId.toLowerCase();
+      document.getElementById("search-input").value = reqId;
+      renderFeed();
+    });
+
+    document.getElementById("btn-copy-json").addEventListener("click", async () => {
+      if (!selectedEvent) return;
+      await navigator.clipboard?.writeText(JSON.stringify(selectedEvent, null, 2));
+    });
+
+    document.getElementById("btn-ready").addEventListener("click", async () => {
+      const readyEl = document.getElementById("ready-sub");
+      readyEl.textContent = "Readiness: Probing Neon & FastAPI...";
+      try {
+        const res = await fetch(withSecret("/api/health/ready"));
+        const data = await res.json();
+        const pg = data.checks?.postgres || {};
+        const ai = data.checks?.aiAgent || {};
+        readyEl.textContent =
+          `Readiness: ${data.status} | PG: ${pg.status} (${pg.latencyMs}ms) | AI: ${ai.status} (${ai.latencyMs}ms, ${ai.pythonRssMb ?? "-"} MB)`;
+      } catch {
+        readyEl.textContent = "Readiness: probe failed";
+      }
+    });
+
+    // SSE stream connection
+    const es = new EventSource(withSecret("/api/telemetry/stream"));
     es.onopen = () => {
-      connDot.className = "dot live";
-      connText.textContent = "Live (SSE)";
+      if (!isPaused) {
+        connDot.className = "dot live";
+        connText.textContent = "Live (SSE)";
+      }
     };
     es.onerror = () => {
-      connDot.className = "dot off";
-      connText.textContent = "Reconnecting...";
+      if (!isPaused) {
+        connDot.className = "dot off";
+        connText.textContent = "Reconnecting";
+      }
     };
     es.addEventListener("snapshot", (ev) => {
+      if (isPaused) return;
       const data = JSON.parse(ev.data);
       renderSnapshot(data);
-      if (Array.isArray(data.recentEvents)) {
-        renderFeed(data.recentEvents);
+      if (allEvents.length === 0 && Array.isArray(data.recentEvents)) {
+        allEvents = data.recentEvents.slice(0, 200);
+        renderFeed();
       }
     });
     es.addEventListener("telemetry_event", (ev) => {
+      if (isPaused) return;
       const entry = JSON.parse(ev.data);
-      feedEl.prepend(buildRow(entry));
-      while (feedEl.children.length > 50) {
-        feedEl.removeChild(feedEl.lastChild);
-      }
+      allEvents.unshift(entry);
+      if (allEvents.length > 200) allEvents.length = 200;
+      renderFeed();
     });
   </script>
 </body>

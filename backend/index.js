@@ -74,13 +74,17 @@ app.use((req, res, next) => {
   res.setHeader("X-Request-Id", requestId);
 
   res.on("finish", () => {
-    recordHttpStatus(res.statusCode);
     const latencyMs = Number(
       (Number(process.hrtime.bigint() - startNs) / 1e6).toFixed(1)
     );
+    recordHttpStatus(res.statusCode, latencyMs);
     const path = req.originalUrl || req.url;
 
-    if (req.method === "GET" && path === "/api/health" && res.statusCode < 400) {
+    if (
+      (req.method === "GET" || req.method === "HEAD") &&
+      path === "/api/health" &&
+      res.statusCode < 400
+    ) {
       logger.debug("http_request", {
         requestId,
         method: req.method,

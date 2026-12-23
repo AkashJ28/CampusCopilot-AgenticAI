@@ -2,9 +2,11 @@ const EventEmitter = require("events");
 
 const FIVE_MIN_MS = 5 * 60 * 1000;
 const ONE_HOUR_MS = 60 * 60 * 1000;
+const BUCKET_MS = 10 * 1000;
+const TIMELINE_BUCKETS = 30; // 30 x 10s = 5 minutes
 const MAX_CHAT_LATENCY_SAMPLES = 200;
 const MAX_HTTP_EVENTS = 5000;
-const MAX_RECENT_EVENTS = 50;
+const MAX_RECENT_EVENTS = 200;
 
 const telemetryBus = new EventEmitter();
 telemetryBus.setMaxListeners(50);
@@ -12,6 +14,18 @@ telemetryBus.setMaxListeners(50);
 const httpEvents = [];
 const chatLatencies = [];
 const recentEvents = [];
+
+function createInitialSecurityStats() {
+  return {
+    authFailures: 0,
+    rateLimitBursts: 0,
+    idMismatchBlocks: 0,
+    corsRejections: 0,
+    upstreamErrors: 0,
+  };
+}
+
+let securityStats = createInitialSecurityStats();
 
 function getUtcDateKey() {
   return new Date().toISOString().slice(0, 10);
@@ -31,12 +45,19 @@ function pruneOldEvents(now) {
   }
 }
 
-function recordHttpStatus(statusCode) {
+function recordHttpStatus(statusCode, latencyMs = null) {
   const now = Date.now();
-  httpEvents.push({ ts: now, statusCode });
+  httpEvents.push({
+    ts: now,
+    statusCode,
+    latencyMs: Number.isFinite(latencyMs) ? latencyMs : null,
+  });
   pruneOldEvents(now);
   if (httpEvents.length > MAX_HTTP_EVENTS) {
     httpEvents.splice(0, httpEvents.length - MAX_HTTP_EVENTS);
+  }
+  if (statusCode === 403) {
+    securityStats.corsRejections += 1;
   }
 }
 
@@ -64,8 +85,22 @@ function recordChatCompletion({ latencyMs, tokens = 0, costUsd = 0 }) {
   }
 }
 
+function trackSecuritySignals(entry) {
+  const ev = entry.event;
+  if (ev === "auth_login_failed") {
+    securityStats.authFailures += 1;
+  } else if (ev === "ai_agent_upstream_error" || ev === "ai_agent_unreachable") {
+    securityStats.upstreamErrors += 1;
+  } else if (ev === "alert_firing") {
+    const key = entry.envelope?.alertKey;
+    if (key === "rate_limit_burst") securityStats.rateLimitBursts += 1;
+    else if (key === "security_id_mismatch") securityStats.idMismatchBlocks += 1;
+  }
+}
+
 function recordTelemetryEvent(entry) {
   if (!entry || entry.level === "DEBUG") return;
+  trackSecuritySignals(entry);
   recentEvents.unshift(entry);
   if (recentEvents.length > MAX_RECENT_EVENTS) {
     recentEvents.length = MAX_RECENT_EVENTS;
@@ -91,6 +126,35 @@ function summarizeWindow(sinceMs) {
   return counts;
 }
 
+function buildTimeline(now) {
+  const currentBucket = Math.floor(now / BUCKET_MS) * BUCKET_MS;
+  const startBucket = currentBucket - (TIMELINE_BUCKETS - 1) * BUCKET_MS;
+  const buckets = [];
+
+  for (let i = 0; i < TIMELINE_BUCKETS; i++) {
+    buckets.push({
+      ts: startBucket + i * BUCKET_MS,
+      total: 0,
+      ok2xx: 0,
+      warn4xx: 0,
+      err5xx: 0,
+    });
+  }
+
+  for (const ev of httpEvents) {
+    if (ev.ts < startBucket) continue;
+    const idx = Math.floor((ev.ts - startBucket) / BUCKET_MS);
+    if (idx >= 0 && idx < TIMELINE_BUCKETS) {
+      buckets[idx].total += 1;
+      if (ev.statusCode >= 500) buckets[idx].err5xx += 1;
+      else if (ev.statusCode >= 400) buckets[idx].warn4xx += 1;
+      else if (ev.statusCode >= 200 && ev.statusCode < 400) buckets[idx].ok2xx += 1;
+    }
+  }
+
+  return buckets;
+}
+
 function percentile(sorted, p) {
   if (sorted.length === 0) return null;
   const idx = Math.min(
@@ -111,17 +175,26 @@ function getMetricsSnapshot() {
       ? { ...dailyTokens }
       : { date: today, requests: 0, tokenUsageEstimated: 0, estimatedCostUsd: 0 };
 
+  const parsedCap = Number(process.env.DAILY_CHAT_LIMIT);
+  const dailyLimit =
+    Number.isFinite(parsedCap) && parsedCap > 0 ? parsedCap : 150;
+
   return {
     http: {
       last5Min: summarizeWindow(now - FIVE_MIN_MS),
       last1Hour: summarizeWindow(now - ONE_HOUR_MS),
     },
+    timeline: buildTimeline(now),
     chatLatencyMs: {
       samples: sortedLatencies.length,
       p50: percentile(sortedLatencies, 50),
       p95: percentile(sortedLatencies, 95),
     },
-    dailyAiUsage: tokenStats,
+    dailyAiUsage: {
+      ...tokenStats,
+      limit: dailyLimit,
+    },
+    security: { ...securityStats },
     recentEvents: [...recentEvents],
   };
 }
@@ -130,6 +203,7 @@ function _resetMetricsForTests() {
   httpEvents.length = 0;
   chatLatencies.length = 0;
   recentEvents.length = 0;
+  securityStats = createInitialSecurityStats();
   dailyTokens = {
     date: getUtcDateKey(),
     requests: 0,

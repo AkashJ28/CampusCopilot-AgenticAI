@@ -292,6 +292,7 @@
       <button class="btn" id="btn-pause">Pause Stream</button>
       <button class="btn" id="btn-export">Export JSON</button>
       <button class="btn" id="btn-clear">Clear View</button>
+      <button class="btn" id="btn-logout">Logout</button>
       <div class="pill">
         <span class="dot" id="conn-dot"></span>
         <span id="conn-text">Connecting</span>
@@ -399,11 +400,6 @@
   </section>
 
   <script>
-    const params = new URLSearchParams(window.location.search);
-    const secret = params.get("secret");
-    const withSecret = (path) =>
-      secret ? `${path}?secret=${encodeURIComponent(secret)}` : path;
-
     let allEvents = [];
     let latestSnapshot = null;
     let selectedEvent = null;
@@ -747,7 +743,7 @@
       const readyEl = document.getElementById("ready-sub");
       readyEl.textContent = "Readiness: Probing Neon & FastAPI...";
       try {
-        const res = await fetch(withSecret("/api/health/ready"));
+        const res = await fetch("/api/health/ready");
         const data = await res.json();
         const pg = data.checks?.postgres || {};
         const ai = data.checks?.aiAgent || {};
@@ -758,8 +754,13 @@
       }
     });
 
+    document.getElementById("btn-logout").addEventListener("click", async () => {
+      await fetch("/ops/logout", { method: "POST" }).catch(() => {});
+      window.location.reload();
+    });
+
     // SSE stream connection
-    const es = new EventSource(withSecret("/api/telemetry/stream"));
+    const es = new EventSource("/api/telemetry/stream");
     es.onopen = () => {
       if (!isPaused) {
         connDot.className = "dot live";

@@ -409,18 +409,45 @@ test("app: /api/health (DB-free), /api/health/ready (200/503), and global JSON e
   assert.ok(authMetrics.json.http.last5Min.total > 0);
   assert.ok(authMetrics.json.circuitBreaker);
 
-  // 9. GET /ops protected by HEALTH_READY_SECRET and returns HTML
+  // 9. GET /ops protected by HEALTH_READY_SECRET (rejects query secret, supports header & /ops/login cookie)
   const unauthOps = await httpRequest(`${baseUrl}/ops`);
   assert.equal(unauthOps.status, 401);
-  const authOps = await httpRequest(`${baseUrl}/ops?secret=my-health-secret`);
+  assert.ok(unauthOps.text.includes("Admin Ops Console"));
+
+  const querySecretOps = await httpRequest(`${baseUrl}/ops?secret=my-health-secret`);
+  assert.equal(querySecretOps.status, 401);
+
+  const badLogin = await httpRequest(`${baseUrl}/ops/login`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ secret: "wrong-secret" }),
+  });
+  assert.equal(badLogin.status, 401);
+
+  const loginRes = await fetch(`${baseUrl}/ops/login`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ secret: "my-health-secret" }),
+  });
+  assert.equal(loginRes.status, 200);
+  const setCookie = loginRes.headers.get("set-cookie") || "";
+  assert.ok(setCookie.includes("ops_session="));
+  assert.ok(setCookie.includes("HttpOnly"));
+  const cookieHeader = setCookie.split(";")[0];
+
+  const authOps = await httpRequest(`${baseUrl}/ops`, {
+    headers: { Cookie: cookieHeader },
+  });
   assert.equal(authOps.status, 200);
   assert.ok(authOps.text.includes("Campus Copilot — SOC Telemetry Console"));
 
-  // 10. GET /api/telemetry/stream (SSE) protected and streams initial snapshot
+  // 10. GET /api/telemetry/stream (SSE) protected and streams initial snapshot via cookie
   const unauthStream = await httpRequest(`${baseUrl}/api/telemetry/stream`);
   assert.equal(unauthStream.status, 401);
 
-  const sseRes = await fetch(`${baseUrl}/api/telemetry/stream?secret=my-health-secret`);
+  const sseRes = await fetch(`${baseUrl}/api/telemetry/stream`, {
+    headers: { Cookie: cookieHeader },
+  });
   assert.equal(sseRes.status, 200);
   assert.ok(sseRes.headers.get("content-type").includes("text/event-stream"));
   const reader = sseRes.body.getReader();
@@ -429,6 +456,23 @@ test("app: /api/health (DB-free), /api/health/ready (200/503), and global JSON e
   assert.ok(chunk.includes("event: snapshot"));
   assert.ok(chunk.includes("circuitBreaker"));
   await reader.cancel();
+
+  // 11. Production fail-closed: if HEALTH_READY_SECRET is unset in production, all ops endpoints return 401
+  const prevNodeEnv = process.env.NODE_ENV;
+  delete process.env.HEALTH_READY_SECRET;
+  process.env.NODE_ENV = "production";
+  try {
+    const prodOps = await httpRequest(`${baseUrl}/ops`);
+    const prodMetrics = await httpRequest(`${baseUrl}/api/metrics`);
+    const prodReady = await httpRequest(`${baseUrl}/api/health/ready`);
+    const prodStream = await httpRequest(`${baseUrl}/api/telemetry/stream`);
+    assert.equal(prodOps.status, 401);
+    assert.equal(prodMetrics.status, 401);
+    assert.equal(prodReady.status, 401);
+    assert.equal(prodStream.status, 401);
+  } finally {
+    process.env.NODE_ENV = prevNodeEnv;
+  }
 });
 
 test("metrics: percentile math (p50/p95), 200-event cap, timeline, and security counters", () => {

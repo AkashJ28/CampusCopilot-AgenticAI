@@ -38,16 +38,126 @@ let lastKnownPythonRssMb = null;
 // Trust first proxy (e.g. Render/Nginx) so rate limiters inspect real client IPs
 app.set("trust proxy", 1);
 
+function timingSafeEqualStr(aStr, bStr) {
+  const a = Buffer.from(String(aStr || ""), "utf8");
+  const b = Buffer.from(String(bStr || ""), "utf8");
+  if (a.length === 0 || a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+function parseCookies(req) {
+  const header = req.header("Cookie") || "";
+  const cookies = {};
+  for (const part of header.split(";")) {
+    const idx = part.indexOf("=");
+    if (idx === -1) continue;
+    const key = part.slice(0, idx).trim();
+    const val = part.slice(idx + 1).trim();
+    if (key) {
+      try {
+        cookies[key] = decodeURIComponent(val);
+      } catch {
+        cookies[key] = val;
+      }
+    }
+  }
+  return cookies;
+}
+
+function signOpsSession(secret, ttlMs = 12 * 60 * 60 * 1000) {
+  const exp = Date.now() + ttlMs;
+  const sig = crypto
+    .createHmac("sha256", secret)
+    .update(String(exp))
+    .digest("hex");
+  return `${exp}.${sig}`;
+}
+
+function verifyOpsSession(token, secret) {
+  if (!token || !secret) return false;
+  const parts = String(token).split(".");
+  if (parts.length !== 2) return false;
+  const [expStr, sig] = parts;
+  const exp = Number(expStr);
+  if (!Number.isFinite(exp) || exp <= Date.now()) return false;
+  const expectedSig = crypto
+    .createHmac("sha256", secret)
+    .update(expStr)
+    .digest("hex");
+  return timingSafeEqualStr(sig, expectedSig);
+}
+
 function hasValidHealthSecret(req) {
   const expected = process.env.HEALTH_READY_SECRET;
-  if (!expected) return true;
-  const provided = String(
-    req.header("X-Health-Secret") || req.query?.secret || ""
-  );
-  const a = Buffer.from(provided, "utf8");
-  const b = Buffer.from(expected, "utf8");
-  if (a.length !== b.length) return false;
-  return crypto.timingSafeEqual(a, b);
+  if (!expected) {
+    // Fail closed in production; allow unconfigured secret only in local/test runs
+    return process.env.NODE_ENV !== "production";
+  }
+
+  const headerSecret = req.header("X-Health-Secret");
+  if (headerSecret && timingSafeEqualStr(headerSecret, expected)) {
+    return true;
+  }
+
+  const cookies = parseCookies(req);
+  if (cookies.ops_session && verifyOpsSession(cookies.ops_session, expected)) {
+    return true;
+  }
+
+  return false;
+}
+
+function buildOpsLoginHtml() {
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Campus Copilot — Admin Ops Login</title>
+  <style>
+    body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #0b1020; color: #e2e8f0; font-family: system-ui, -apple-system, sans-serif; }
+    .card { width: 100%; max-width: 360px; background: #121a30; border: 1px solid #24304d; border-radius: 10px; padding: 24px; box-sizing: border-box; }
+    h1 { margin: 0 0 8px; font-size: 18px; }
+    p { margin: 0 0 16px; font-size: 13px; color: #94a3b8; }
+    input { width: 100%; box-sizing: border-box; padding: 10px 12px; border-radius: 6px; border: 1px solid #334155; background: #0b1020; color: #f8fafc; font-size: 14px; margin-bottom: 12px; }
+    button { width: 100%; padding: 10px; border: 0; border-radius: 6px; background: #3b82f6; color: #fff; font-weight: 600; cursor: pointer; font-size: 14px; }
+    button:hover { background: #2563eb; }
+    .err { color: #f87171; font-size: 12px; margin-top: 10px; min-height: 16px; }
+  </style>
+</head>
+<body>
+  <form class="card" id="ops-login-form">
+    <h1>Admin Ops Console</h1>
+    <p>Enter your admin secret to access logs, metrics, and readiness.</p>
+    <input type="password" id="secret" placeholder="HEALTH_READY_SECRET" autocomplete="current-password" required />
+    <button type="submit">Sign In</button>
+    <div class="err" id="err"></div>
+  </form>
+  <script>
+    document.getElementById("ops-login-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const errEl = document.getElementById("err");
+      errEl.textContent = "";
+      const secret = document.getElementById("secret").value;
+      try {
+        const res = await fetch("/ops/login", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ secret }),
+        });
+        if (!res.ok) {
+          const data = await res.json().catch(() => ({}));
+          errEl.textContent = data.error || "Invalid admin secret.";
+          return;
+        }
+        window.location.reload();
+      } catch {
+        errEl.textContent = "Network error.";
+      }
+    });
+  </script>
+</body>
+</html>`;
 }
 
 function buildMetricsPayload() {
@@ -325,10 +435,46 @@ app.get("/api/telemetry/stream", (req, res) => {
   });
 });
 
-// Live Ops Telemetry Dashboard (protected by HEALTH_READY_SECRET when set)
+// Admin login/logout for /ops (sets HttpOnly signed session cookie)
+app.post("/ops/login", authLimiter, (req, res) => {
+  const expected = process.env.HEALTH_READY_SECRET;
+  if (!expected) {
+    return res.status(503).json({
+      error: "Admin ops login is disabled until HEALTH_READY_SECRET is configured.",
+    });
+  }
+
+  const provided = String(req.body?.secret || "");
+  if (!timingSafeEqualStr(provided, expected)) {
+    logger.warn("ops_login_failed", { requestId: req.requestId });
+    return res.status(401).json({ error: "Invalid admin secret." });
+  }
+
+  const token = signOpsSession(expected);
+  const isHttps =
+    req.secure ||
+    req.header("X-Forwarded-Proto") === "https" ||
+    process.env.NODE_ENV === "production";
+  res.cookie("ops_session", token, {
+    httpOnly: true,
+    sameSite: "strict",
+    secure: isHttps,
+    maxAge: 12 * 60 * 60 * 1000,
+    path: "/",
+  });
+  logger.info("ops_login_success", { requestId: req.requestId });
+  return res.json({ status: "ok" });
+});
+
+app.post("/ops/logout", (_req, res) => {
+  res.clearCookie("ops_session", { path: "/" });
+  return res.json({ status: "ok" });
+});
+
+// Live Ops Telemetry Dashboard (protected by HEALTH_READY_SECRET cookie or header)
 app.get("/ops", (req, res) => {
   if (!hasValidHealthSecret(req)) {
-    return res.status(401).send("Unauthorized: provide ?secret=... or X-Health-Secret.");
+    return res.status(401).send(buildOpsLoginHtml());
   }
   return res.sendFile(path.join(__dirname, "views", "ops.html"));
 });

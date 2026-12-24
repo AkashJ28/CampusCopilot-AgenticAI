@@ -29,6 +29,7 @@ const professorRoutes = require("./routes/professors");
 const courseRoutes = require("./routes/courses");
 const recruiterRoutes = require("./routes/recruiters");
 const chatRoutes = require("./routes/chat");
+const channelRoutes = require("./routes/channels");
 const semesterRoutes = require("./routes/semesters");
 const placementsRoutes = require("./routes/placements");
 
@@ -488,6 +489,8 @@ app.get("/ops", (req, res) => {
 app.use("/api/auth", authLimiter, authRoutes);
 
 app.use("/api/chat", authMiddleware, chatLimiter, chatRoutes);
+
+app.use("/api/channels", channelRoutes);
 
 app.use("/api/students", internalAuthMiddleware, studentRoutes);
 app.use("/api/professors", internalAuthMiddleware, professorRoutes);

@@ -137,5 +137,102 @@ class TestAiAgentObservability(unittest.TestCase):
         self.assertEqual(resp.content["metadata"]["error_type"], "ValueError")
 
 
+class TestAiAgentGuardrailsAndBugs(unittest.TestCase):
+    def test_off_topic_code_and_essay_blocked_without_calling_llm(self):
+        cloud = MagicMock()
+        main = load_main_with_mocks(cloud_executor=cloud)
+        req = types.SimpleNamespace(headers={"x-request-id": "req_scope_1"})
+        identity = {"userId": 1, "role": "Student", "studentId": 4, "name": "Priya"}
+
+        for prompt in [
+            "Write a C++ program for binary search",
+            "Write an essay on climate change",
+            "Give me python code to sort a list",
+            "Explain C++ pointers with code",
+        ]:
+            res = asyncio.run(main.ask_agent(main.Query(query=prompt, user_identity=identity), req))
+            self.assertEqual(res["metadata"]["grounding_status"], "out_of_scope")
+            self.assertEqual(res["metadata"]["tier"], "guardrail")
+            self.assertIn("Campus Copilot", res["response"])
+
+        cloud.invoke.assert_not_called()
+
+    def test_campus_queries_not_falsely_blocked(self):
+        cloud = MagicMock()
+        cloud.invoke.return_value = {"output": "Your CGPA is 8.5 and you cleared 20 credits."}
+        main = load_main_with_mocks(cloud_executor=cloud)
+        req = types.SimpleNamespace(headers={"x-request-id": "req_campus_1"})
+        identity = {"userId": 1, "role": "Student", "studentId": 4, "name": "Priya"}
+
+        for prompt in [
+            "Search for a C++ course",
+            "What is my current CGPA and how many credits have I cleared?",
+            "Which recruiting companies am I eligible to apply for?",
+            "When and where is my next class?",
+        ]:
+            self.assertFalse(main.is_off_topic_request(prompt))
+
+        res = asyncio.run(
+            main.ask_agent(
+                main.Query(
+                    query="What is my current CGPA and how many credits have I cleared?",
+                    user_identity=identity,
+                ),
+                req,
+            )
+        )
+        self.assertEqual(res["metadata"]["grounding_status"], "verified")
+        self.assertEqual(cloud.invoke.call_count, 1)
+        passed_payload = cloud.invoke.call_args[0][0]
+        self.assertIn("current_datetime:", passed_payload["context"])
+
+    def test_callback_handles_none_inputs_and_role_restrictions(self):
+        main = load_main_with_mocks(cloud_executor=MagicMock())
+        cb = main.TimingCallbackHandler(
+            user_identity={"userId": 1, "role": "Student", "studentId": 5, "professorId": None}
+        )
+
+        # Single-quoted dict string with inputs=None should not crash
+        cb.on_tool_start(
+            {"name": "get_student_performance"},
+            "{'student_id': '5'}",
+            inputs=None,
+        )
+        self.assertEqual(cb.logic_trace_steps[-1], "[ID Verified] -> [Tool: get_student_performance]")
+
+        # Mismatched student_id raises GroundingException
+        with self.assertRaises(main.GroundingException):
+            cb.on_tool_start({"name": "get_student_performance"}, "{'student_id': 99}", inputs=None)
+
+        # Student calling professor-only tool without professor_id arg raises GroundingException
+        with self.assertRaises(main.GroundingException):
+            cb.on_tool_start({"name": "get_students_in_class"}, "{'class_id': 1}", inputs={"class_id": 1})
+
+    def test_extract_raw_tool_call_handles_fenced_json(self):
+        main = load_main_with_mocks(cloud_executor=MagicMock())
+        fenced = '```json\n{"name": "get_student_placements", "parameters": {"student_id": 4}}\n```'
+        parsed = main._extract_raw_tool_call(fenced)
+        self.assertEqual(parsed, ("get_student_placements", {"student_id": 4}))
+
+    def test_none_name_and_role_handled_safely(self):
+        cloud = MagicMock()
+        cloud.invoke.return_value = {"output": "Hello!"}
+        main = load_main_with_mocks(cloud_executor=cloud)
+        req = types.SimpleNamespace(headers={"x-request-id": "req_none_1"})
+        res = asyncio.run(
+            main.ask_agent(
+                main.Query(
+                    query="Hi",
+                    user_identity={"userId": 2, "roleId": 1, "role": None, "name": None, "studentId": 7},
+                ),
+                req,
+            )
+        )
+        self.assertEqual(res["response"], "Hello!")
+        passed_payload = cloud.invoke.call_args[0][0]
+        self.assertEqual(passed_payload["name"], "Unknown")
+        self.assertIn("Role: Student", passed_payload["context"])
+
+
 if __name__ == "__main__":
     unittest.main()

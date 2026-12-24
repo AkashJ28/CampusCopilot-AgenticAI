@@ -2,6 +2,11 @@ const express = require("express");
 const router = express.Router();
 const pool = require("../db");
 
+function parsePositiveInt(raw) {
+  const n = Number(raw);
+  return Number.isInteger(n) && n > 0 ? n : null;
+}
+
 // Get logged-in professor profile
 router.get("/me", async (req, res) => {
   const professorId = req.user.professorId;
@@ -97,8 +102,8 @@ router.get("/me/schedule", async (req, res) => {
     }
     if (day) {
       paramCount++;
-      params.push(day);
-      query += ` AND cs.day_of_week = $${paramCount}`;
+      params.push(String(day).trim());
+      query += ` AND LOWER(cs.day_of_week) = LOWER($${paramCount})`;
     }
     query += ` ORDER BY cs.start_time;`;
 
@@ -115,7 +120,10 @@ router.get("/me/schedule", async (req, res) => {
 
 // Get specific professor profile by ID
 router.get("/:id", async (req, res) => {
-  const { id } = req.params;
+  const id = parsePositiveInt(req.params.id);
+  if (!id) {
+    return res.status(400).json({ error: "Invalid professor_id." });
+  }
   try {
     const result = await pool.query(
       "SELECT professor_id, name, department FROM professors WHERE professor_id = $1 AND is_active = TRUE",
@@ -135,7 +143,10 @@ router.get("/:id", async (req, res) => {
 
 // Get classes of a specific professor
 router.get("/:id/classes", async (req, res) => {
-  const { id } = req.params;
+  const id = parsePositiveInt(req.params.id);
+  if (!id) {
+    return res.status(400).json({ error: "Invalid professor_id." });
+  }
   const { semester_id } = req.query;
 
   try {
@@ -169,7 +180,10 @@ router.get("/:id/classes", async (req, res) => {
 
 // Get schedule of a specific professor
 router.get("/:id/schedule", async (req, res) => {
-  const { id } = req.params;
+  const id = parsePositiveInt(req.params.id);
+  if (!id) {
+    return res.status(400).json({ error: "Invalid professor_id." });
+  }
   const { semester_id, day } = req.query;
 
   try {
@@ -190,8 +204,8 @@ router.get("/:id/schedule", async (req, res) => {
     }
     if (day) {
       paramCount++;
-      params.push(day);
-      query += ` AND cs.day_of_week = $${paramCount}`;
+      params.push(String(day).trim());
+      query += ` AND LOWER(cs.day_of_week) = LOWER($${paramCount})`;
     }
     query += ` ORDER BY cs.start_time;`;
 

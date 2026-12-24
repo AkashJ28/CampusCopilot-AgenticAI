@@ -1,242 +1,883 @@
-import React, { useState, useEffect, useRef } from "react";
+import React, { useState, useEffect, useRef, useCallback } from "react";
 import axios from "axios";
 import { useNavigate } from "react-router-dom";
 import { motion, AnimatePresence } from "framer-motion";
-import { 
-  Activity, Lock, LogOut, Cpu, Send 
+import {
+  Orbit,
+  Send,
+  Lock,
+  LogOut,
+  Plus,
+  Menu,
+  X,
+  Calendar,
+  Clock,
+  GraduationCap,
+  Briefcase,
+  BookOpen,
+  Sparkles,
+  Copy,
+  Check,
+  MessageSquare,
+  ExternalLink,
+  AlertTriangle,
+  Cpu,
 } from "lucide-react";
 import ChangePasswordModal from "./ChangePasswordModal";
+import ThemeToggle from "./ThemeToggle";
+
+const API_URL = process.env.REACT_APP_API_URL || "http://localhost:3001";
+
+const STUDENT_PROMPTS = [
+  {
+    id: "today",
+    label: "Today's Schedule",
+    subtitle: "Classes, rooms & timings for today",
+    prompt: "What is my class schedule for today?",
+    icon: Calendar,
+  },
+  {
+    id: "next",
+    label: "Next Class",
+    subtitle: "When & where my next lecture is",
+    prompt: "When and where is my next class?",
+    icon: Clock,
+  },
+  {
+    id: "cgpa",
+    label: "CGPA & Credits",
+    subtitle: "Current GPA & cleared credits",
+    prompt: "What is my current CGPA and how many credits have I cleared?",
+    icon: GraduationCap,
+  },
+  {
+    id: "placements",
+    label: "Eligible Placements",
+    subtitle: "Recruiters matching my criteria",
+    prompt: "Which recruiting companies am I eligible to apply for?",
+    icon: Briefcase,
+  },
+  {
+    id: "courses",
+    label: "My Courses",
+    subtitle: "Active courses & instructors",
+    prompt: "List all the courses I am currently enrolled in.",
+    icon: BookOpen,
+  },
+];
+
+const PROFESSOR_PROMPTS = [
+  {
+    id: "today",
+    label: "Today's Lectures",
+    subtitle: "Classes I am teaching today",
+    prompt: "What classes am I teaching today?",
+    icon: Calendar,
+  },
+  {
+    id: "next",
+    label: "Next Class",
+    subtitle: "Room & time for my next lecture",
+    prompt: "When and where is my next lecture?",
+    icon: Clock,
+  },
+  {
+    id: "courses",
+    label: "My Courses",
+    subtitle: "Assigned courses & sections",
+    prompt: "Which courses am I teaching this semester?",
+    icon: BookOpen,
+  },
+  {
+    id: "students",
+    label: "Student Roster",
+    subtitle: "Overview of enrolled students",
+    prompt: "Show me the students enrolled in my courses.",
+    icon: GraduationCap,
+  },
+];
+
+function getGreeting() {
+  const hour = new Date().getHours();
+  if (hour < 12) return "Good morning";
+  if (hour < 17) return "Good afternoon";
+  return "Good evening";
+}
+
+function formatTime(iso) {
+  try {
+    return new Date(iso).toLocaleTimeString([], {
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+  } catch {
+    return "";
+  }
+}
+
+function renderInlineFormatting(text) {
+  const parts = String(text).split(/(\*\*[^*]+\*\*|`[^`]+`)/g);
+  return parts.map((part, idx) => {
+    if (part.startsWith("**") && part.endsWith("**") && part.length > 4) {
+      return (
+        <strong key={idx} className="font-semibold text-slate-900 dark:text-white">
+          {part.slice(2, -2)}
+        </strong>
+      );
+    }
+    if (part.startsWith("`") && part.endsWith("`") && part.length > 2) {
+      return (
+        <code
+          key={idx}
+          className="px-1.5 py-0.5 rounded bg-slate-200/80 dark:bg-slate-800 text-indigo-700 dark:text-indigo-300 font-mono text-[0.82em]"
+        >
+          {part.slice(1, -1)}
+        </code>
+      );
+    }
+    return part;
+  });
+}
 
 const ChatPage = () => {
   const [messages, setMessages] = useState([]);
   const [input, setInput] = useState("");
   const [isLoading, setIsLoading] = useState(false);
   const [isModalOpen, setIsModalOpen] = useState(false);
-  const [lastMetadata, setLastMetadata] = useState(null);
-  const [currentThought, setCurrentThought] = useState("");
-  
-  const navigate = useNavigate();
-  const getUser = () => {
-    try {
-      const u = localStorage.getItem("user");
-      return u ? JSON.parse(u) : null;
-    } catch { return null; }
-  };
-  
-  const userRef = useRef(getUser());
-  const messagesEndRef = useRef(null);
+  const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [currentThought, setCurrentThought] = useState("Analyzing...");
+  const [copiedIdx, setCopiedIdx] = useState(null);
+  const [telegramChannel, setTelegramChannel] = useState(null);
+  const [isLinkingTelegram, setIsLinkingTelegram] = useState(false);
 
-  const scrollToBottom = () => {
-    messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  };
-  
-  useEffect(scrollToBottom, [messages, isLoading, currentThought]);
+  const navigate = useNavigate();
+  const messagesEndRef = useRef(null);
+  const textareaRef = useRef(null);
+
+  const [user] = useState(() => {
+    try {
+      const raw = localStorage.getItem("user");
+      return raw ? JSON.parse(raw) : null;
+    } catch {
+      return null;
+    }
+  });
+
+  const isStudent = user?.role === "Student";
+  const quickPrompts = isStudent ? STUDENT_PROMPTS : PROFESSOR_PROMPTS;
 
   useEffect(() => {
     const token = localStorage.getItem("token");
-    const user = userRef.current;
-
     if (!token || !user) {
       navigate("/login");
-    } else {
-      setMessages([
-        {
-          from: "copilot",
-          text: `Welcome, ${user?.name || "User"}!`,
-        },
-      ]);
     }
-  }, [navigate]);
-
-  const renderMessageContent = (text) => {
-    if (typeof text !== 'string') {
-        try { text = JSON.stringify(text); } catch(e) { text = String(text); }
-    }
-    if (text.includes("- ") || text.includes("* ")) {
-        const lines = text.split('\n');
-        return (
-            <div className="space-y-2 mt-2">
-                {lines.map((line, i) => {
-                    if (line.trim().startsWith('- ') || line.trim().startsWith('* ')) {
-                        return (
-                            <motion.div 
-                              initial={{ opacity: 0, x: -5 }}
-                              animate={{ opacity: 1, x: 0 }}
-                              key={i} className="bg-slate-800/30 p-3 rounded-xl border border-slate-700/30 text-slate-300 flex items-start"
-                            >
-                                <span className="text-indigo-400 mr-3 mt-1">•</span>
-                                <span className="leading-relaxed">{line.replace(/^[-*]\s*/, '')}</span>
-                            </motion.div>
-                        );
-                    }
-                    return <p key={i} className="mb-2 text-slate-400 leading-relaxed">{line}</p>;
-                })}
-            </div>
-        );
-    }
-    return <div className="whitespace-pre-wrap leading-relaxed text-slate-300">{text}</div>;
-  };
-
-  const handleSend = async () => {
-    if (!input.trim() || isLoading) return;
-    const userMessage = { from: "user", text: input };
-    setMessages((prev) => [...prev, userMessage]);
-    setInput("");
-    setIsLoading(true);
-
-    try {
-      const token = localStorage.getItem("token");
-      const response = await axios.post(
-        `${process.env.REACT_APP_API_URL || 'http://localhost:3001'}/api/chat`,
-        { message: input },
-        { headers: { Authorization: `Bearer ${token}` } }
-      );
-      
-      let finalReply = response.data.reply;
-      setMessages((prev) => [...prev, { from: "copilot", text: finalReply || "" }]);
-      if (response.data.metadata) setLastMetadata(response.data.metadata);
-      
-    } catch (error) {
-      setMessages((prev) => [...prev, { from: "copilot", text: "System encountered an error.", isError: true }]);
-    } finally {
-      setIsLoading(false);
-    }
-  };
+  }, [navigate, user]);
 
   useEffect(() => {
-    let interval;
-    if (isLoading) {
-      const thoughts = ["Analyzing...", "Searching records...", "Generating..."];
-      let i = 0;
-      interval = setInterval(() => {
-        i = (i + 1) % thoughts.length;
-        setCurrentThought(thoughts[i]);
-      }, 1200);
-    }
+    messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [messages, isLoading, currentThought]);
+
+  useEffect(() => {
+    const token = localStorage.getItem("token");
+    if (!token || !user) return;
+    axios
+      .get(`${API_URL}/api/channels/linked`, {
+        headers: { Authorization: `Bearer ${token}` },
+      })
+      .then((res) => {
+        const channels = res.data?.channels || [];
+        const tg = channels.find(
+          (c) => c.platform === "telegram" && c.is_active !== false
+        );
+        setTelegramChannel(tg || null);
+      })
+      .catch(() => {
+        // Non-fatal if channels route is unavailable
+      });
+  }, [user]);
+
+  useEffect(() => {
+    if (!isLoading) return;
+    const thoughts = [
+      "Checking your campus records...",
+      "Querying schedule & database...",
+      "Drafting grounded response...",
+    ];
+    let i = 0;
+    setCurrentThought(thoughts[0]);
+    const interval = setInterval(() => {
+      i = (i + 1) % thoughts.length;
+      setCurrentThought(thoughts[i]);
+    }, 1400);
     return () => clearInterval(interval);
   }, [isLoading]);
 
-  if (!userRef.current) return null;
-  const accentColor = userRef.current.role === "Student" ? "indigo" : "emerald";
+  const sendMessage = useCallback(
+    async (textToSend) => {
+      const trimmed = String(textToSend || "").trim();
+      if (!trimmed || isLoading) return;
+
+      const userMessage = {
+        from: "user",
+        text: trimmed,
+        ts: new Date().toISOString(),
+      };
+      setMessages((prev) => [...prev, userMessage]);
+      setInput("");
+      setSidebarOpen(false);
+      if (textareaRef.current) {
+        textareaRef.current.style.height = "auto";
+      }
+      setIsLoading(true);
+
+      try {
+        const token = localStorage.getItem("token");
+        const response = await axios.post(
+          `${API_URL}/api/chat`,
+          { message: trimmed },
+          { headers: { Authorization: `Bearer ${token}` } }
+        );
+
+        setMessages((prev) => [
+          ...prev,
+          {
+            from: "copilot",
+            text: response.data.reply || "",
+            metadata: response.data.metadata || null,
+            ts: new Date().toISOString(),
+          },
+        ]);
+      } catch (error) {
+        const status = error.response?.status;
+        if (status === 401) {
+          localStorage.removeItem("token");
+          localStorage.removeItem("user");
+          navigate("/login");
+          return;
+        }
+        let errText =
+          error.response?.data?.error ||
+          "Could not reach Campus Copilot right now. Please try again.";
+        if (status === 429) {
+          errText =
+            error.response?.data?.error ||
+            "Rate limit or daily AI cap reached. Please wait before sending more messages.";
+        } else if (status === 503) {
+          errText =
+            "The AI service is temporarily busy or recovering. Please try again in a few seconds.";
+        }
+
+        setMessages((prev) => [
+          ...prev,
+          {
+            from: "copilot",
+            text: errText,
+            isError: true,
+            ts: new Date().toISOString(),
+          },
+        ]);
+      } finally {
+        setIsLoading(false);
+      }
+    },
+    [isLoading, navigate]
+  );
+
+  const handleConnectTelegram = async () => {
+    if (isLinkingTelegram) return;
+    setIsLinkingTelegram(true);
+    try {
+      const token = localStorage.getItem("token");
+      const res = await axios.post(
+        `${API_URL}/api/channels/link-token`,
+        { platform: "telegram" },
+        { headers: { Authorization: `Bearer ${token}` } }
+      );
+      if (res.data?.deepLink) {
+        window.open(res.data.deepLink, "_blank", "noopener,noreferrer");
+      }
+    } catch {
+      // Ignore transient errors
+    } finally {
+      setIsLinkingTelegram(false);
+    }
+  };
+
+  const handleCopy = async (text, idx) => {
+    try {
+      await navigator.clipboard?.writeText(text);
+      setCopiedIdx(idx);
+      setTimeout(() => setCopiedIdx(null), 1600);
+    } catch {
+      // Ignore clipboard permission errors
+    }
+  };
+
+  const handleLogout = () => {
+    localStorage.removeItem("token");
+    localStorage.removeItem("user");
+    navigate("/login");
+  };
+
+  const handleTextareaChange = (e) => {
+    setInput(e.target.value);
+    const el = e.target;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(el.scrollHeight, 140)}px`;
+  };
+
+  const handleKeyDown = (e) => {
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      sendMessage(input);
+    }
+  };
+
+  const renderMessageContent = (raw) => {
+    const text =
+      typeof raw === "string"
+        ? raw
+        : (() => {
+            try {
+              return JSON.stringify(raw, null, 2);
+            } catch {
+              return String(raw);
+            }
+          })();
+
+    const lines = text.split("\n");
+    return (
+      <div className="space-y-1.5 text-sm leading-relaxed text-slate-700 dark:text-slate-200">
+        {lines.map((line, i) => {
+          const trimmed = line.trim();
+          if (!trimmed) return <div key={i} className="h-1.5" />;
+
+          if (trimmed.startsWith("### ") || trimmed.startsWith("## ")) {
+            const heading = trimmed.replace(/^#{2,3}\s+/, "");
+            return (
+              <h4
+                key={i}
+                className="font-semibold text-slate-900 dark:text-white pt-1 text-[0.95rem]"
+              >
+                {renderInlineFormatting(heading)}
+              </h4>
+            );
+          }
+
+          if (/^[-*•]\s+/.test(trimmed)) {
+            return (
+              <div
+                key={i}
+                className="flex items-start gap-2.5 pl-1 py-0.5"
+              >
+                <span
+                  className={`mt-2 w-1.5 h-1.5 rounded-full shrink-0 ${
+                    isStudent ? "bg-indigo-500" : "bg-emerald-500"
+                  }`}
+                />
+                <span>{renderInlineFormatting(trimmed.replace(/^[-*•]\s+/, ""))}</span>
+              </div>
+            );
+          }
+
+          const numMatch = trimmed.match(/^(\d+)\.\s+(.*)$/);
+          if (numMatch) {
+            return (
+              <div key={i} className="flex items-start gap-2 pl-1 py-0.5">
+                <span className="font-semibold text-xs mt-0.5 text-slate-500 dark:text-slate-400 shrink-0">
+                  {numMatch[1]}.
+                </span>
+                <span>{renderInlineFormatting(numMatch[2])}</span>
+              </div>
+            );
+          }
+
+          return <p key={i}>{renderInlineFormatting(line)}</p>;
+        })}
+      </div>
+    );
+  };
+
+  if (!user) return null;
+
+  const initials = (user.name || "U")
+    .split(" ")
+    .map((w) => w[0])
+    .join("")
+    .slice(0, 2)
+    .toUpperCase();
+
+  const SidebarContent = () => (
+    <div className="flex flex-col h-full bg-white dark:bg-[#030712] border-r border-slate-200 dark:border-slate-800/80">
+      {/* Brand + New Chat */}
+      <div className="p-4 border-b border-slate-200 dark:border-slate-800/80 space-y-3">
+        <div className="flex items-center justify-between">
+          <div className="flex items-center gap-2.5">
+            <div className="p-2 rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+              <Orbit
+                className={`w-5 h-5 ${
+                  isStudent
+                    ? "text-indigo-600 dark:text-indigo-400"
+                    : "text-emerald-600 dark:text-emerald-400"
+                }`}
+              />
+            </div>
+            <div>
+              <p className="font-bold text-sm tracking-tight text-slate-900 dark:text-white">
+                Campus Copilot
+              </p>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                {user.role} Workspace
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setSidebarOpen(false)}
+            className="lg:hidden p-1.5 rounded-lg text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
+            aria-label="Close sidebar"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        <button
+          type="button"
+          onClick={() => {
+            setMessages([]);
+            setSidebarOpen(false);
+          }}
+          className={`w-full flex items-center justify-center gap-2 py-2.5 px-3 rounded-xl text-xs font-semibold text-white transition-colors shadow-sm ${
+            isStudent
+              ? "bg-indigo-600 hover:bg-indigo-500"
+              : "bg-emerald-600 hover:bg-emerald-500"
+          }`}
+        >
+          <Plus className="w-4 h-4" />
+          New Chat
+        </button>
+      </div>
+
+      {/* Quick Prompts */}
+      <div className="flex-1 overflow-y-auto p-3 space-y-5">
+        <div>
+          <p className="px-2 mb-2 text-[11px] font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500">
+            Quick Prompts
+          </p>
+          <div className="space-y-1">
+            {quickPrompts.map((item) => {
+              const Icon = item.icon;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  disabled={isLoading}
+                  onClick={() => sendMessage(item.prompt)}
+                  className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-left text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-900 transition-colors disabled:opacity-50"
+                >
+                  <Icon
+                    className={`w-4 h-4 shrink-0 ${
+                      isStudent
+                        ? "text-indigo-600 dark:text-indigo-400"
+                        : "text-emerald-600 dark:text-emerald-400"
+                    }`}
+                  />
+                  <span className="truncate">{item.label}</span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Telegram Sync Card */}
+        <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-800 space-y-2.5">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-semibold text-slate-800 dark:text-slate-200 flex items-center gap-1.5">
+              <MessageSquare className="w-3.5 h-3.5 text-sky-500" />
+              Telegram Bot
+            </span>
+            {telegramChannel ? (
+              <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-100 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300">
+                Linked
+              </span>
+            ) : (
+              <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-slate-200 text-slate-600 dark:bg-slate-800 dark:text-slate-400">
+                Not linked
+              </span>
+            )}
+          </div>
+          <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+            {telegramChannel
+              ? `Synced with ${
+                  telegramChannel.external_username
+                    ? `@${telegramChannel.external_username}`
+                    : "your Telegram chat"
+                }.`
+              : "Query schedules & grades directly from Telegram."}
+          </p>
+          <button
+            type="button"
+            onClick={handleConnectTelegram}
+            disabled={isLinkingTelegram}
+            className="w-full inline-flex items-center justify-center gap-1.5 py-2 px-3 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 transition-colors"
+          >
+            <span>
+              {isLinkingTelegram
+                ? "Generating link..."
+                : telegramChannel
+                ? "Open Telegram Bot"
+                : "Connect Telegram"}
+            </span>
+            <ExternalLink className="w-3 h-3" />
+          </button>
+        </div>
+      </div>
+
+      {/* User Footer */}
+      <div className="p-3 border-t border-slate-200 dark:border-slate-800/80 space-y-2.5">
+        <div className="flex items-center gap-2.5 px-1">
+          <div
+            className={`w-9 h-9 rounded-full flex items-center justify-center text-xs font-bold text-white shrink-0 ${
+              isStudent ? "bg-indigo-600" : "bg-emerald-600"
+            }`}
+          >
+            {initials}
+          </div>
+          <div className="min-w-0 flex-1">
+            <p className="text-xs font-semibold text-slate-900 dark:text-white truncate">
+              {user.name || "User"}
+            </p>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+              {user.email}
+            </p>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-2 gap-1.5">
+          <button
+            type="button"
+            onClick={() => setIsModalOpen(true)}
+            className="flex items-center justify-center gap-1.5 py-2 px-2 rounded-lg text-[11px] font-medium border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-900 transition-colors"
+          >
+            <Lock className="w-3 h-3" />
+            Password
+          </button>
+          <button
+            type="button"
+            onClick={handleLogout}
+            className="flex items-center justify-center gap-1.5 py-2 px-2 rounded-lg text-[11px] font-medium border border-slate-200 dark:border-slate-800 text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-500/10 transition-colors"
+          >
+            <LogOut className="w-3 h-3" />
+            Logout
+          </button>
+        </div>
+      </div>
+    </div>
+  );
 
   return (
-    /* w-screen used to eliminate side gutters */
-    <div className="flex h-screen w-screen bg-[#020617] text-slate-200 font-sans overflow-hidden">
-      
-      {/* Sidebar */}
-      <aside className="w-20 lg:w-72 bg-[#030712] border-r border-slate-900 flex flex-col z-30">
-        <div className="p-6 mb-4 flex items-center justify-center lg:justify-start border-b border-slate-900/50">
-          <div className={`w-10 h-10 rounded-xl bg-${accentColor}-600/20 border border-${accentColor}-500/30 flex items-center justify-center text-${accentColor}-400`}>
-            <Cpu size={20} />
-          </div>
-          <h1 className="hidden lg:block ml-4 text-xl font-bold text-white tracking-tight">Campus<span className={`text-${accentColor}-500`}>Copilot</span></h1>
-        </div>
-        
-        <div className="flex-1 px-4 py-4">
-            <div className="hidden lg:block p-4 rounded-2xl bg-slate-900/30 border border-slate-800/50 text-[11px] uppercase tracking-widest text-slate-500 font-semibold">
-                Session Active
-            </div>
-        </div>
-
-        <div className="p-4 border-t border-slate-900 space-y-2">
-          {/* Settings changed to Change Password */}
-          <button onClick={() => setIsModalOpen(true)} className="w-full flex items-center justify-center lg:justify-start px-3 py-3 text-slate-500 hover:bg-slate-900 hover:text-white rounded-xl transition-all group">
-            <Lock size={18} className="group-hover:scale-110 transition-transform duration-300" />
-            <span className="hidden lg:block ml-3 font-medium text-sm">Change Password</span>
-          </button>
-          <button onClick={() => { localStorage.clear(); navigate('/login'); }} className="w-full flex items-center justify-center lg:justify-start px-3 py-3 text-rose-500/70 hover:bg-rose-500/5 hover:text-rose-400 rounded-xl transition-all group">
-            <LogOut size={18} className="group-hover:-translate-x-1 transition-transform" />
-            <span className="hidden lg:block ml-3 font-medium text-sm">Disconnect</span>
-          </button>
-        </div>
+    <div className="h-screen w-full flex bg-slate-50 text-slate-900 dark:bg-[#020617] dark:text-slate-100 overflow-hidden font-sans transition-colors duration-200">
+      {/* Desktop Sidebar */}
+      <aside className="hidden lg:block w-72 shrink-0 h-full">
+        <SidebarContent />
       </aside>
 
-      {/* Main Chat Area */}
-      <main className="flex-1 flex flex-col relative min-w-0">
-        
-        {/* Header - Node Edge and Encrypted removed */}
-        <header className="h-14 bg-black/20 backdrop-blur-md border-b border-white/5 flex items-center px-8 z-20">
-          <div className="flex items-center gap-6 text-[10px] font-mono tracking-widest text-slate-500">
-            {lastMetadata?.total_latency_sec && (
-              <div className="flex items-center gap-2">
-                <Activity size={14} />
-                <span>LATENCY: {lastMetadata.total_latency_sec.toFixed(2)}s</span>
-              </div>
+      {/* Mobile Sidebar Drawer */}
+      <AnimatePresence>
+        {sidebarOpen && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            className="fixed inset-0 z-40 lg:hidden flex"
+          >
+            <div
+              className="fixed inset-0 bg-slate-950/60 backdrop-blur-sm"
+              onClick={() => setSidebarOpen(false)}
+            />
+            <motion.aside
+              initial={{ x: -280 }}
+              animate={{ x: 0 }}
+              exit={{ x: -280 }}
+              transition={{ type: "spring", damping: 28, stiffness: 280 }}
+              className="relative z-10 w-72 max-w-[85vw] h-full"
+            >
+              <SidebarContent />
+            </motion.aside>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Main Workspace */}
+      <div className="flex-1 flex flex-col min-w-0 h-full">
+        {/* Top Header */}
+        <header className="h-14 px-4 sm:px-6 border-b border-slate-200 dark:border-slate-800/80 bg-white/80 dark:bg-[#020617]/80 backdrop-blur-md flex items-center justify-between shrink-0">
+          <div className="flex items-center gap-3">
+            <button
+              type="button"
+              onClick={() => setSidebarOpen(true)}
+              className="lg:hidden p-2 rounded-lg border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300"
+              aria-label="Open menu"
+            >
+              <Menu className="w-4 h-4" />
+            </button>
+            <div className="flex items-center gap-2">
+              <span className="text-sm font-semibold text-slate-900 dark:text-white">
+                Campus Copilot
+              </span>
+              <span
+                className={`px-2 py-0.5 rounded-full text-[11px] font-semibold border ${
+                  isStudent
+                    ? "bg-indigo-50 text-indigo-700 border-indigo-200 dark:bg-indigo-500/10 dark:text-indigo-300 dark:border-indigo-500/20"
+                    : "bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-500/10 dark:text-emerald-300 dark:border-emerald-500/20"
+                }`}
+              >
+                {user.role}
+              </span>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <ThemeToggle />
+            {messages.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setMessages([])}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-800 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-900 transition-colors"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Clear</span>
+              </button>
             )}
           </div>
         </header>
 
-        {/* Chat Messages */}
-        <div className="flex-1 overflow-y-auto p-6 lg:p-12 space-y-10 z-10 scroll-smooth">
-          <div className="max-w-4xl mx-auto space-y-10">
-            <AnimatePresence>
-              {messages.map((msg, index) => {
-                const isUser = msg.from === "user";
-                return (
-                  <motion.div 
-                    initial={{ opacity: 0, y: 10 }}
-                    animate={{ opacity: 1, y: 0 }}
-                    key={index} 
-                    className={`flex ${isUser ? "justify-end" : "justify-start"}`}
+        {/* Chat Area */}
+        <main className="flex-1 overflow-y-auto px-4 sm:px-6 py-6">
+          <div className="max-w-3xl mx-auto h-full">
+            {messages.length === 0 ? (
+              <div className="min-h-full flex flex-col justify-center py-4 space-y-8">
+                <div className="text-center space-y-3">
+                  <div
+                    className={`w-12 h-12 mx-auto rounded-2xl flex items-center justify-center border shadow-sm ${
+                      isStudent
+                        ? "bg-indigo-50 border-indigo-200 text-indigo-600 dark:bg-indigo-500/10 dark:border-indigo-500/20 dark:text-indigo-400"
+                        : "bg-emerald-50 border-emerald-200 text-emerald-600 dark:bg-emerald-500/10 dark:border-emerald-500/20 dark:text-emerald-400"
+                    }`}
                   >
-                    {!isUser && (
-                        <div className="w-8 h-8 rounded-lg bg-slate-900 border border-slate-800 flex items-center justify-center mr-4 mt-1 shrink-0">
-                            <Cpu size={14} className={`text-${accentColor}-400`} />
+                    <Sparkles className="w-6 h-6" />
+                  </div>
+                  <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 dark:text-white">
+                    {getGreeting()}, {user.name?.split(" ")[0] || "there"}
+                  </h1>
+                  <p className="text-sm text-slate-500 dark:text-slate-400 max-w-md mx-auto">
+                    Ask anything about your live campus records, or pick a quick action below to get started.
+                  </p>
+                </div>
+
+                {/* Quick-Prompt Cards */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  {quickPrompts.slice(0, 4).map((item) => {
+                    const Icon = item.icon;
+                    return (
+                      <motion.button
+                        key={item.id}
+                        whileHover={{ y: -2 }}
+                        whileTap={{ scale: 0.99 }}
+                        type="button"
+                        onClick={() => sendMessage(item.prompt)}
+                        className="p-4 rounded-2xl text-left border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/50 hover:border-indigo-300 dark:hover:border-slate-700 shadow-sm hover:shadow transition-all group"
+                      >
+                        <div className="flex items-start gap-3">
+                          <div
+                            className={`p-2 rounded-xl shrink-0 ${
+                              isStudent
+                                ? "bg-indigo-50 text-indigo-600 dark:bg-indigo-500/10 dark:text-indigo-400"
+                                : "bg-emerald-50 text-emerald-600 dark:bg-emerald-500/10 dark:text-emerald-400"
+                            }`}
+                          >
+                            <Icon className="w-4 h-4" />
+                          </div>
+                          <div className="min-w-0">
+                            <p className="text-sm font-semibold text-slate-900 dark:text-white group-hover:text-indigo-600 dark:group-hover:text-indigo-400 transition-colors">
+                              {item.label}
+                            </p>
+                            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                              {item.subtitle}
+                            </p>
+                          </div>
                         </div>
-                    )}
-                    <div className={`max-w-[85%] px-6 py-4 shadow-xl leading-relaxed ${
-                        isUser 
-                          ? `bg-${accentColor}-600 text-white rounded-2xl rounded-tr-none` 
-                          : msg.isError 
-                            ? "bg-rose-950/20 border border-rose-900/30 text-rose-200 rounded-2xl rounded-tl-none"
-                            : "bg-slate-900/50 border border-slate-800/50 text-slate-300 rounded-2xl rounded-tl-none"
+                      </motion.button>
+                    );
+                  })}
+                </div>
+              </div>
+            ) : (
+              <div className="space-y-6 pb-4">
+                {messages.map((msg, idx) => {
+                  const isUser = msg.from === "user";
+                  return (
+                    <motion.div
+                      key={idx}
+                      initial={{ opacity: 0, y: 8 }}
+                      animate={{ opacity: 1, y: 0 }}
+                      className={`flex gap-3 ${isUser ? "justify-end" : "justify-start"}`}
+                    >
+                      {!isUser && (
+                        <div
+                          className={`w-8 h-8 rounded-xl flex items-center justify-center shrink-0 border mt-0.5 ${
+                            msg.isError
+                              ? "bg-red-50 border-red-200 text-red-600 dark:bg-red-500/10 dark:border-red-500/20 dark:text-red-400"
+                              : isStudent
+                              ? "bg-indigo-50 border-indigo-200 text-indigo-600 dark:bg-indigo-500/10 dark:border-indigo-500/20 dark:text-indigo-400"
+                              : "bg-emerald-50 border-emerald-200 text-emerald-600 dark:bg-emerald-500/10 dark:border-emerald-500/20 dark:text-emerald-400"
+                          }`}
+                        >
+                          {msg.isError ? (
+                            <AlertTriangle className="w-4 h-4" />
+                          ) : (
+                            <Cpu className="w-4 h-4" />
+                          )}
+                        </div>
+                      )}
+
+                      <div
+                        className={`max-w-[85%] sm:max-w-[78%] rounded-2xl px-4 py-3 ${
+                          isUser
+                            ? isStudent
+                              ? "bg-indigo-600 text-white shadow-sm"
+                              : "bg-emerald-600 text-white shadow-sm"
+                            : msg.isError
+                            ? "bg-red-50 dark:bg-red-500/10 border border-red-200 dark:border-red-500/20 text-red-700 dark:text-red-300"
+                            : "bg-white dark:bg-slate-900/70 border border-slate-200 dark:border-slate-800 shadow-sm"
+                        }`}
+                      >
+                        {isUser ? (
+                          <p className="text-sm whitespace-pre-wrap leading-relaxed">
+                            {msg.text}
+                          </p>
+                        ) : (
+                          renderMessageContent(msg.text)
+                        )}
+
+                        <div
+                          className={`mt-2 flex items-center justify-between gap-3 text-[10px] ${
+                            isUser
+                              ? "text-white/70"
+                              : "text-slate-400 dark:text-slate-500"
+                          }`}
+                        >
+                          <span>{formatTime(msg.ts)}</span>
+                          {!isUser && !msg.isError && (
+                            <div className="flex items-center gap-2">
+                              {msg.metadata?.tier && (
+                                <span className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 uppercase tracking-wider">
+                                  {msg.metadata.tier}
+                                </span>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => handleCopy(msg.text, idx)}
+                                className="inline-flex items-center gap-1 hover:text-slate-700 dark:hover:text-slate-200 transition-colors"
+                              >
+                                {copiedIdx === idx ? (
+                                  <>
+                                    <Check className="w-3 h-3 text-emerald-500" />
+                                    <span>Copied</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <Copy className="w-3 h-3" />
+                                    <span>Copy</span>
+                                  </>
+                                )}
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    </motion.div>
+                  );
+                })}
+
+                {isLoading && (
+                  <div className="flex gap-3 justify-start">
+                    <div
+                      className={`w-8 h-8 rounded-xl flex items-center justify-center shrink-0 border ${
+                        isStudent
+                          ? "bg-indigo-50 border-indigo-200 text-indigo-600 dark:bg-indigo-500/10 dark:border-indigo-500/20 dark:text-indigo-400"
+                          : "bg-emerald-50 border-emerald-200 text-emerald-600 dark:bg-emerald-500/10 dark:border-emerald-500/20 dark:text-emerald-400"
                       }`}
                     >
-                      {isUser ? msg.text : renderMessageContent(msg.text)}
+                      <Cpu className="w-4 h-4 animate-pulse" />
                     </div>
-                  </motion.div>
-                );
-              })}
-            </AnimatePresence>
-            
-            {isLoading && (
-              <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} className="flex justify-start ml-12">
-                <div className="bg-slate-900/80 border border-slate-800 px-4 py-2 rounded-xl font-mono text-[11px] text-slate-500 flex items-center gap-3">
-                    <div className="w-1.5 h-1.5 bg-indigo-500 rounded-full animate-bounce"></div>
-                    {currentThought}
-                </div>
-              </motion.div>
-            )}
-            <div ref={messagesEndRef} className="h-10" />
-          </div>
-        </div>
+                    <div className="rounded-2xl px-4 py-3 bg-white dark:bg-slate-900/70 border border-slate-200 dark:border-slate-800 shadow-sm flex items-center gap-2.5 text-xs text-slate-500 dark:text-slate-400">
+                      <span className="flex gap-1">
+                        <span className="w-1.5 h-1.5 rounded-full bg-indigo-500 animate-bounce" />
+                        <span className="w-1.5 h-1.5 rounded-full bg-indigo-500 animate-bounce [animation-delay:150ms]" />
+                        <span className="w-1.5 h-1.5 rounded-full bg-indigo-500 animate-bounce [animation-delay:300ms]" />
+                      </span>
+                      <span>{currentThought}</span>
+                    </div>
+                  </div>
+                )}
 
-        {/* Input Field */}
-        <div className="p-6 lg:p-10 bg-gradient-to-t from-[#020617] via-[#020617] to-transparent z-20">
-          <div className="max-w-4xl mx-auto relative group">
-            <div className="relative flex items-center bg-slate-900 border border-slate-800 rounded-2xl shadow-2xl p-2 focus-within:border-slate-700 transition-all">
-              <input
-                type="text"
+                <div ref={messagesEndRef} />
+              </div>
+            )}
+          </div>
+        </main>
+
+        {/* Composer */}
+        <footer className="border-t border-slate-200 dark:border-slate-800/80 bg-white/90 dark:bg-[#020617]/90 backdrop-blur-md px-4 sm:px-6 py-3 shrink-0">
+          <div className="max-w-3xl mx-auto space-y-2.5">
+            {/* Persistent Quick-Prompt Chips */}
+            <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5 no-scrollbar">
+              {quickPrompts.map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  disabled={isLoading}
+                  onClick={() => sendMessage(item.prompt)}
+                  className="shrink-0 px-3 py-1 rounded-full text-xs font-medium border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 text-slate-600 dark:text-slate-300 hover:border-indigo-300 dark:hover:border-slate-700 hover:text-indigo-600 dark:hover:text-indigo-400 transition-colors disabled:opacity-50"
+                >
+                  {item.label}
+                </button>
+              ))}
+            </div>
+
+            {/* Input Box */}
+            <div className="flex items-end gap-2 p-2 rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/70 focus-within:border-indigo-500 dark:focus-within:border-slate-600 focus-within:ring-2 focus-within:ring-indigo-500/15 transition-all">
+              <textarea
+                ref={textareaRef}
+                rows={1}
                 value={input}
-                onChange={(e) => setInput(e.target.value)}
-                onKeyPress={(e) => e.key === "Enter" && handleSend()}
-                placeholder="Message Campus Copilot..."
-                disabled={isLoading}
-                className="flex-1 bg-transparent px-5 py-3 text-slate-200 placeholder-slate-600 focus:outline-none text-sm"
+                onChange={handleTextareaChange}
+                onKeyDown={handleKeyDown}
+                placeholder="Ask about your schedule, grades, courses, or placements..."
+                className="flex-1 bg-transparent px-2.5 py-2 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 outline-none resize-none max-h-36"
               />
-              <button 
-                onClick={handleSend} 
-                disabled={isLoading || !input.trim()}
-                className={`bg-${accentColor}-600 hover:bg-${accentColor}-500 disabled:bg-slate-800 disabled:text-slate-600 text-white p-3 rounded-xl transition-all ml-2`}
+              <button
+                type="button"
+                disabled={!input.trim() || isLoading}
+                onClick={() => sendMessage(input)}
+                aria-label="Send message"
+                className={`p-2.5 rounded-xl text-white transition-all disabled:opacity-40 shrink-0 ${
+                  isStudent
+                    ? "bg-indigo-600 hover:bg-indigo-500"
+                    : "bg-emerald-600 hover:bg-emerald-500"
+                }`}
               >
-                <Send size={18} />
+                <Send className="w-4 h-4" />
               </button>
             </div>
           </div>
-        </div>
-      </main>
+        </footer>
+      </div>
 
-      {isModalOpen && <ChangePasswordModal onClose={() => setIsModalOpen(false)} />}
+      {isModalOpen && (
+        <ChangePasswordModal onClose={() => setIsModalOpen(false)} />
+      )}
     </div>
   );
 };

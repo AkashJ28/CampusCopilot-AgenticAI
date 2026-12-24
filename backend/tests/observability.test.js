@@ -426,7 +426,10 @@ test("app: /api/health (DB-free), /api/health/ready (200/503), and global JSON e
 
   const loginRes = await fetch(`${baseUrl}/ops/login`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: {
+      "Content-Type": "application/json",
+      Origin: baseUrl,
+    },
     body: JSON.stringify({ secret: "my-health-secret" }),
   });
   assert.equal(loginRes.status, 200);

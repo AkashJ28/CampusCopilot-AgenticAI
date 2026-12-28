@@ -394,6 +394,54 @@ test("telegramService: chunkText preserves Unicode surrogate pairs and sanitizeT
   );
   assert.equal(redactedMsg.includes("999:SUPERSECRET"), false);
   assert.match(redactedMsg, /bot\[REDACTED\]/);
+
+  // AggregateError (Node 20 Happy Eyeballs 250ms autoSelectFamily timeout wrapped by axios)
+  const agg = new AggregateError(
+    [Object.assign(new Error("connect ENETUNREACH"), { code: "ENETUNREACH" }),
+     Object.assign(new Error("connect ETIMEDOUT"), { code: "ETIMEDOUT" })],
+    ""
+  );
+  const axiosWrapped = Object.assign(new Error("Error"), { code: "ETIMEDOUT", cause: agg });
+  const aggMsg = telegramService.sanitizeTelegramError(axiosWrapped);
+  assert.match(aggMsg, /ETIMEDOUT/);
+  assert.match(aggMsg, /ENETUNREACH/);
+  assert.equal(telegramService.isRetryableNetworkError(axiosWrapped), true);
+  assert.equal(telegramService.isRetryableNetworkError({ response: { status: 400 } }), false);
+});
+
+test("telegramService: sendTelegramMessage uses IPv4 keepAlive agent and retries transient AggregateError", async () => {
+  const axios = require("axios");
+  const origPost = axios.post;
+  const origToken = process.env.TELEGRAM_BOT_TOKEN;
+  process.env.TELEGRAM_BOT_TOKEN = "123456:TEST_TOKEN_VALUE";
+
+  let calls = 0;
+  let seenAgent = null;
+  axios.post = async (_url, _body, opts) => {
+    calls += 1;
+    seenAgent = opts?.httpsAgent;
+    if (calls === 1) {
+      throw Object.assign(new Error("Error"), {
+        name: "AggregateError",
+        cause: new AggregateError(
+          [Object.assign(new Error("timeout"), { code: "ETIMEDOUT" })],
+          ""
+        ),
+      });
+    }
+    return { data: { ok: true } };
+  };
+
+  try {
+    await telegramService.sendTelegramMessage("12345", "hello world");
+    assert.equal(calls, 2);
+    assert.equal(seenAgent?.options?.family, 4);
+    assert.equal(seenAgent?.options?.keepAlive, true);
+  } finally {
+    axios.post = origPost;
+    if (origToken === undefined) delete process.env.TELEGRAM_BOT_TOKEN;
+    else process.env.TELEGRAM_BOT_TOKEN = origToken;
+  }
 });
 
 test("channelService (H2, H3, H5): claimWebhookUpdate, createLinkToken invalidation, resolveUserIdentity, revokeAllUserChannelsAndTokens", async () => {

@@ -1,7 +1,24 @@
+const https = require("https");
 const axios = require("axios");
 const logger = require("../utils/logger");
 const chatService = require("./chatService");
 const channelService = require("./channelService");
+
+const telegramHttpsAgent = new https.Agent({
+  keepAlive: true,
+  family: 4,
+  maxSockets: 10,
+});
+
+const TRANSIENT_NETWORK_CODES = new Set([
+  "ECONNRESET",
+  "ETIMEDOUT",
+  "EAI_AGAIN",
+  "ENETUNREACH",
+  "ECONNREFUSED",
+  "EPIPE",
+  "ERR_NETWORK",
+]);
 
 const TELEGRAM_MAX_MESSAGE_LEN = 4000;
 const TELEGRAM_MAX_SEND_RETRIES = 2;
@@ -106,9 +123,44 @@ function redactBotToken(str) {
 function sanitizeTelegramError(err) {
   const status = err?.response?.status;
   const description = err?.response?.data?.description;
-  const base = description || err?.message || "Telegram API error";
+  const code = err?.code || err?.cause?.code;
+  const nestedErrors = Array.isArray(err?.errors)
+    ? err.errors
+    : Array.isArray(err?.cause?.errors)
+      ? err.cause.errors
+      : null;
+
+  let base = description || err?.message || "Telegram API error";
+  if (!description && nestedErrors && nestedErrors.length > 0) {
+    const parts = nestedErrors
+      .slice(0, 4)
+      .map((sub) => sub?.code || sub?.message || sub?.name || "unknown");
+    base = `${base} [${parts.join(", ")}]`;
+  }
+  if (!description && code && !base.includes(code)) {
+    base = `${code}: ${base}`;
+  }
+
   const redacted = redactBotToken(base).slice(0, 300);
   return status ? `Telegram API HTTP ${status}: ${redacted}` : redacted;
+}
+
+function isRetryableNetworkError(err) {
+  if (err?.response) return false;
+  if (err?.name === "AggregateError" || err?.cause?.name === "AggregateError") {
+    return true;
+  }
+  if (err?.code && TRANSIENT_NETWORK_CODES.has(err.code)) {
+    return true;
+  }
+  if (err?.cause?.code && TRANSIENT_NETWORK_CODES.has(err.cause.code)) {
+    return true;
+  }
+  // axios@1.12 converts empty-message AggregateError (Node 20 autoSelectFamily 250ms timeout) into message="Error"
+  if (err?.message === "Error" && !err?.response) {
+    return true;
+  }
+  return false;
 }
 
 function chunkText(text, maxLen = TELEGRAM_MAX_MESSAGE_LEN) {
@@ -174,7 +226,7 @@ async function sendTelegramMessage(chatId, text) {
         await axios.post(
           url,
           { chat_id: chatId, text: part },
-          { timeout: 10000 }
+          { timeout: 10000, httpsAgent: telegramHttpsAgent }
         );
         break;
       } catch (err) {
@@ -186,6 +238,18 @@ async function sendTelegramMessage(chatId, text) {
             chatId: String(chatId),
             attempt,
             waitMs,
+          });
+          await sleep(waitMs);
+          continue;
+        }
+        if (isRetryableNetworkError(err) && attempt < TELEGRAM_MAX_SEND_RETRIES) {
+          attempt += 1;
+          const waitMs = 300 * attempt;
+          logger.warn("telegram_send_network_retry", {
+            chatId: String(chatId),
+            attempt,
+            waitMs,
+            detail: sanitizeTelegramError(err),
           });
           await sleep(waitMs);
           continue;
@@ -203,7 +267,7 @@ async function tryDeleteMessage(chatId, messageId) {
     await axios.post(
       `https://api.telegram.org/bot${token}/deleteMessage`,
       { chat_id: chatId, message_id: messageId },
-      { timeout: 5000 }
+      { timeout: 5000, httpsAgent: telegramHttpsAgent }
     );
   } catch (err) {
     logger.warn("telegram_delete_message_failed", {
@@ -473,5 +537,6 @@ module.exports = {
   chunkText,
   parseCommand,
   sanitizeTelegramError,
+  isRetryableNetworkError,
   _resetRateLimitersForTests,
 };

@@ -1,6 +1,6 @@
 import json
 from typing import Optional
-from langchain.tools import tool
+from langchain_core.tools import tool
 from auth import parse_positive_int
 from tools.api_service import get_data
 

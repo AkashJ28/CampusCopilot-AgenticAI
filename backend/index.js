@@ -16,13 +16,15 @@ const {
 } = require("./services/notifier");
 const {
   recordHttpStatus,
+  recordCorsRejection,
+  recordSecuritySignal,
   subscribeTelemetry,
   getMetricsSnapshot,
 } = require("./services/metrics");
 
 const authMiddleware = require("./middleware/authMiddleware");
 const internalAuthMiddleware = require("./middleware/internalAuthMiddleware");
-const { createRateLimiter } = require("./middleware/rateLimiter");
+const { createRateLimiter, isRateLimitDisabled } = require("./middleware/rateLimiter");
 
 const authRoutes = require("./routes/auth");
 const studentRoutes = require("./routes/students");
@@ -104,8 +106,18 @@ function buildOpsHtmlCsp(filePath) {
 
 const OPS_DASHBOARD_CSP = buildOpsHtmlCsp(OPS_HTML_PATH);
 
-// Trust first proxy (e.g. Render/Nginx) so rate limiters inspect real client IPs
-app.set("trust proxy", 1);
+// Trust configured proxy hops (default 1 for Render/Nginx) so rate limiters inspect real client IPs
+function resolveTrustProxyHops() {
+  const raw = process.env.TRUST_PROXY_HOPS;
+  if (raw !== undefined && raw !== "") {
+    const parsed = Number(raw);
+    if (Number.isInteger(parsed) && parsed >= 0 && parsed <= 10) {
+      return parsed;
+    }
+  }
+  return 1;
+}
+app.set("trust proxy", resolveTrustProxyHops());
 
 function timingSafeEqualStr(aStr, bStr) {
   const a = Buffer.from(String(aStr || ""), "utf8");
@@ -133,27 +145,62 @@ function parseCookies(req) {
   return cookies;
 }
 
+const MAX_REVOKED_OPS_JTIS = 5000;
+const revokedOpsJtis = new Map();
+
+function pruneRevokedOpsJtis(now = Date.now()) {
+  for (const [jti, exp] of revokedOpsJtis.entries()) {
+    if (exp <= now) {
+      revokedOpsJtis.delete(jti);
+    }
+  }
+  while (revokedOpsJtis.size > MAX_REVOKED_OPS_JTIS) {
+    const oldest = revokedOpsJtis.keys().next().value;
+    if (oldest === undefined) break;
+    revokedOpsJtis.delete(oldest);
+  }
+}
+
 function signOpsSession(secret, ttlMs = 12 * 60 * 60 * 1000) {
   const exp = Date.now() + ttlMs;
+  const jti = crypto.randomBytes(16).toString("hex");
+  const payload = `${exp}.${jti}`;
   const sig = crypto
     .createHmac("sha256", secret)
-    .update(String(exp))
+    .update(payload)
     .digest("hex");
-  return `${exp}.${sig}`;
+  return `${payload}.${sig}`;
+}
+
+function parseVerifiedOpsSession(token, secret) {
+  if (!token || !secret) return null;
+  const parts = String(token).split(".");
+  if (parts.length !== 3) return null;
+  const [expStr, jti, sig] = parts;
+  if (!/^\d+$/.test(expStr) || !/^[0-9a-f]{32}$/.test(jti)) return null;
+  const exp = Number(expStr);
+  const now = Date.now();
+  if (!Number.isFinite(exp) || exp <= now) return null;
+  const expectedSig = crypto
+    .createHmac("sha256", secret)
+    .update(`${expStr}.${jti}`)
+    .digest("hex");
+  if (!timingSafeEqualStr(sig, expectedSig)) return null;
+  pruneRevokedOpsJtis(now);
+  if (revokedOpsJtis.has(jti)) return null;
+  return { exp, jti };
 }
 
 function verifyOpsSession(token, secret) {
-  if (!token || !secret) return false;
-  const parts = String(token).split(".");
-  if (parts.length !== 2) return false;
-  const [expStr, sig] = parts;
-  const exp = Number(expStr);
-  if (!Number.isFinite(exp) || exp <= Date.now()) return false;
-  const expectedSig = crypto
-    .createHmac("sha256", secret)
-    .update(expStr)
-    .digest("hex");
-  return timingSafeEqualStr(sig, expectedSig);
+  return parseVerifiedOpsSession(token, secret) !== null;
+}
+
+function revokeOpsSession(token, secret) {
+  const parsed = parseVerifiedOpsSession(token, secret);
+  if (!parsed) return false;
+  pruneRevokedOpsJtis();
+  revokedOpsJtis.set(parsed.jti, parsed.exp);
+  return true;
 }
 
 const HEALTH_AUTH_MAX_KEYS = 5000;
@@ -183,7 +230,7 @@ function getHealthAuthFailureKey(req) {
 }
 
 function isHealthAuthBlocked(req) {
-  if (process.env.ENABLE_RATE_LIMIT === "false") {
+  if (isRateLimitDisabled()) {
     return { blocked: false, resetSeconds: 0 };
   }
   const key = getHealthAuthFailureKey(req);
@@ -205,7 +252,7 @@ function isHealthAuthBlocked(req) {
 }
 
 function recordHealthAuthFailure(req) {
-  if (process.env.ENABLE_RATE_LIMIT === "false") return;
+  if (isRateLimitDisabled()) return;
   const key = getHealthAuthFailureKey(req);
   const now = Date.now();
   let entry = healthAuthFailures.get(key);
@@ -342,10 +389,18 @@ function buildOpsLoginHtml(nonce) {
 }
 
 function buildMetricsPayload() {
+  const snapshot = getMetricsSnapshot();
+  const chatUsage =
+    typeof chatRoutes.getDailyUsageSnapshot === "function"
+      ? chatRoutes.getDailyUsageSnapshot()
+      : null;
+  if (chatUsage && snapshot.dailyAiUsage && chatUsage.date === snapshot.dailyAiUsage.date) {
+    snapshot.dailyAiUsage.requests = chatUsage.count;
+  }
   return {
     status: "ok",
     uptimeSec: Math.round(process.uptime()),
-    ...getMetricsSnapshot(),
+    ...snapshot,
     circuitBreaker: chatRoutes.getCircuitBreakerState(),
     memory: getMemoryStats(),
     pool: {
@@ -512,6 +567,7 @@ const authLimiter = createRateLimiter({
   max: Number(process.env.AUTH_RATE_LIMIT_MAX) || 20,
   message: "Too many authentication attempts. Please try again later.",
   onLimitReached: (req, _key, info) => {
+    recordSecuritySignal("rateLimitBurst");
     sendCriticalAlert(
       "rate_limit_burst_auth",
       "Auth Rate Limit Burst Detected",
@@ -536,6 +592,7 @@ const chatLimiter = createRateLimiter({
   message: "Chat rate limit exceeded. Please wait before sending more messages.",
   keyGenerator: (req) => `${req.ip}:${req.user?.userId || "anon"}`,
   onLimitReached: (req, _key, info) => {
+    recordSecuritySignal("rateLimitBurst");
     sendCriticalAlert(
       "rate_limit_burst_chat",
       "Chat Rate Limit Burst Detected",
@@ -673,12 +730,96 @@ app.get("/api/metrics", (req, res) => {
   return res.json(buildMetricsPayload());
 });
 
+// Bounded shared SSE broadcaster (single snapshot timer + single telemetry listener)
+const activeSseClients = new Set();
+let sharedSseHeartbeat = null;
+let sharedTelemetryUnsubscribe = null;
+
+function getMaxSseClients() {
+  const parsed = Number(process.env.OPS_SSE_MAX_CLIENTS);
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : 10;
+}
+
+function removeSseClient(res, { destroy = false } = {}) {
+  if (!activeSseClients.delete(res)) return;
+  if (activeSseClients.size === 0) {
+    if (sharedSseHeartbeat) {
+      clearInterval(sharedSseHeartbeat);
+      sharedSseHeartbeat = null;
+    }
+    if (sharedTelemetryUnsubscribe) {
+      sharedTelemetryUnsubscribe();
+      sharedTelemetryUnsubscribe = null;
+    }
+  }
+  if (destroy) {
+    try {
+      if (!res.writableEnded) res.end();
+    } catch {
+      // Ignore socket close errors during teardown
+    }
+    try {
+      if (!res.destroyed && typeof res.destroy === "function") res.destroy();
+    } catch {
+      // Ignore socket destroy errors during teardown
+    }
+  }
+}
+
+function writeSseFrame(res, frame) {
+  if (res.writableEnded || res.destroyed) {
+    removeSseClient(res, { destroy: true });
+    return false;
+  }
+  try {
+    res.write(frame);
+    return true;
+  } catch {
+    removeSseClient(res, { destroy: true });
+    return false;
+  }
+}
+
+function broadcastSse(eventName, data) {
+  if (activeSseClients.size === 0) return;
+  const frame = `event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`;
+  for (const clientRes of Array.from(activeSseClients)) {
+    writeSseFrame(clientRes, frame);
+  }
+}
+
+function ensureSharedSseFeed() {
+  if (!sharedTelemetryUnsubscribe) {
+    sharedTelemetryUnsubscribe = subscribeTelemetry((entry) => {
+      broadcastSse("telemetry_event", entry);
+    });
+  }
+  if (!sharedSseHeartbeat) {
+    sharedSseHeartbeat = setInterval(() => {
+      broadcastSse("snapshot", buildMetricsPayload());
+    }, 3000);
+    if (typeof sharedSseHeartbeat.unref === "function") {
+      sharedSseHeartbeat.unref();
+    }
+  }
+}
+
+function closeAllSseClients() {
+  for (const clientRes of Array.from(activeSseClients)) {
+    removeSseClient(clientRes, { destroy: true });
+  }
+}
+
 // Live SSE telemetry stream (protected by HEALTH_READY_SECRET)
 app.get("/api/telemetry/stream", (req, res) => {
   const authResult = authorizeHealthRequest(req, res);
   if (authResult === null) return;
   if (!authResult) {
     return res.status(401).json({ error: "Unauthorized" });
+  }
+
+  if (activeSseClients.size >= getMaxSseClients()) {
+    return res.status(503).json({ error: "Too many active telemetry streams." });
   }
 
   res.setHeader("Content-Type", "text/event-stream");
@@ -688,27 +829,17 @@ app.get("/api/telemetry/stream", (req, res) => {
     res.flushHeaders();
   }
 
-  const sendSse = (eventName, data) => {
-    res.write(`event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`);
-  };
-
-  sendSse("snapshot", buildMetricsPayload());
-
-  const unsubscribe = subscribeTelemetry((entry) => {
-    sendSse("telemetry_event", entry);
-  });
-
-  const heartbeat = setInterval(() => {
-    sendSse("snapshot", buildMetricsPayload());
-  }, 3000);
-  if (typeof heartbeat.unref === "function") {
-    heartbeat.unref();
+  activeSseClients.add(res);
+  const initialFrame = `event: snapshot\ndata: ${JSON.stringify(buildMetricsPayload())}\n\n`;
+  if (!writeSseFrame(res, initialFrame)) {
+    return;
   }
+  ensureSharedSseFeed();
 
-  req.on("close", () => {
-    clearInterval(heartbeat);
-    unsubscribe();
-  });
+  const onClose = () => removeSseClient(res);
+  req.on("close", onClose);
+  res.on("close", onClose);
+  res.on("error", () => removeSseClient(res, { destroy: true }));
 });
 
 // Admin login/logout for /ops (sets HttpOnly signed session cookie)
@@ -742,7 +873,12 @@ app.post("/ops/login", authLimiter, (req, res) => {
   return res.json({ status: "ok" });
 });
 
-app.post("/ops/logout", (_req, res) => {
+app.post("/ops/logout", (req, res) => {
+  const expected = process.env.HEALTH_READY_SECRET;
+  const cookies = parseCookies(req);
+  if (expected && cookies.ops_session) {
+    revokeOpsSession(cookies.ops_session, expected);
+  }
   res.clearCookie("ops_session", { path: "/" });
   return res.json({ status: "ok" });
 });
@@ -789,6 +925,7 @@ app.use("/api/placements", internalAuthMiddleware, placementsRoutes);
 // Global Express JSON error handler
 app.use((err, req, res, _next) => {
   if (err && err.message === "Not allowed by CORS") {
+    recordCorsRejection();
     return res.status(403).json({ error: "Not allowed by CORS." });
   }
   if (err instanceof SyntaxError && err.status === 400 && "body" in err) {
@@ -811,7 +948,7 @@ app.use((err, req, res, _next) => {
       requestId: req.requestId,
       route: safeRoute,
       errorType: err?.name || "Error",
-      message: err?.message || "Unknown error",
+      errorCode: err?.code || "INTERNAL_ERROR",
     },
     {
       severity: "CRITICAL",
@@ -905,9 +1042,13 @@ if (require.main === module) {
     }
     isShuttingDown = true;
     clearInterval(watchdogTimer);
+    closeAllSseClients();
     logger.info("backend_shutdown_initiated", { signal });
     const forceTimer = setTimeout(() => {
       logger.warn("backend_shutdown_forced");
+      if (typeof server.closeAllConnections === "function") {
+        server.closeAllConnections();
+      }
       process.exit(1);
     }, 10000);
     if (typeof forceTimer.unref === "function") {
@@ -942,13 +1083,15 @@ if (require.main === module) {
 
   process.on("unhandledRejection", (reason) => {
     const message = reason instanceof Error ? reason.message : String(reason);
+    const errorType = reason instanceof Error ? reason.name : typeof reason;
+    const errorCode = reason instanceof Error && reason.code ? reason.code : "UNHANDLED_REJECTION";
     const stack = reason instanceof Error ? reason.stack : undefined;
     logger.error("unhandled_rejection", { message });
     writeStderrStack("unhandled_rejection", undefined, stack);
     sendCriticalAlert(
       "express_unhandled_rejection",
       "Unhandled Promise Rejection",
-      { errorType: "UnhandledRejection", message },
+      { errorType, errorCode },
       { remediable: true, runbookHint: "Inspect unhandled promise rejection in backend logs." }
     ).catch(() => {});
   });
@@ -965,7 +1108,7 @@ if (require.main === module) {
         "Uncaught Backend Exception",
         {
           errorType: err?.name || "Error",
-          message: err?.message || String(err),
+          errorCode: err?.code || "UNCAUGHT_EXCEPTION",
         },
         { remediable: true, runbookHint: "Process crashed on uncaughtException; inspect logs." }
       ).catch(() => {}),
@@ -974,5 +1117,10 @@ if (require.main === module) {
     process.exit(1);
   });
 }
+
+app.closeAllSseClients = closeAllSseClients;
+app.getActiveSseClientCount = () => activeSseClients.size;
+app._resetOpsSessionsForTests = () => revokedOpsJtis.clear();
+app.resolveTrustProxyHops = resolveTrustProxyHops;
 
 module.exports = app;

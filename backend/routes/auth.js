@@ -7,6 +7,7 @@ const jwt = require("jsonwebtoken");
 const { DateTime } = require("luxon");
 require("dotenv").config();
 const authMiddleware = require("../middleware/authMiddleware");
+const { createLoginLockout } = require("../middleware/rateLimiter");
 const channelService = require("../services/channelService");
 const logger = require("../utils/logger");
 const { sendCriticalAlert } = require("../services/notifier");
@@ -15,6 +16,40 @@ const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const MIN_PASSWORD_LEN = 8;
 const MAX_PASSWORD_LEN = 128;
+
+function getSafePath(req) {
+  return String(req.originalUrl || req.url || "").split("?")[0];
+}
+
+function getPositiveIntEnv(name, fallback) {
+  const raw = Number(process.env[name]);
+  return Number.isInteger(raw) && raw > 0 ? raw : fallback;
+}
+
+const loginLockout = createLoginLockout({
+  maxAttempts: getPositiveIntEnv("LOGIN_LOCKOUT_MAX_ATTEMPTS", 5),
+  windowMs: getPositiveIntEnv("LOGIN_LOCKOUT_WINDOW_MINUTES", 15) * 60 * 1000,
+  lockoutMs: getPositiveIntEnv("LOGIN_LOCKOUT_DURATION_MINUTES", 15) * 60 * 1000,
+  onLockout: (req, info) => {
+    sendCriticalAlert(
+      "auth_email_lockout",
+      "Per-Email Login Lockout Triggered",
+      {
+        route: getSafePath(req),
+        emailHashPrefix: info.emailHashPrefix,
+        count: info.count,
+        maxAttempts: info.maxAttempts,
+        retryAfterSeconds: info.retryAfterSeconds,
+        requestId: req?.requestId,
+      },
+      {
+        severity: "WARNING",
+        remediable: false,
+        runbookHint: "Review repeated failed login attempts against a targeted email hash prefix.",
+      }
+    ).catch(() => {});
+  },
+});
 
 let dummyHashPromise = null;
 function getDummyHash() {
@@ -164,13 +199,18 @@ router.post("/register", async (req, res) => {
     }
     logger.error("auth_register_db_error", {
       requestId: req.requestId,
-      route: req.originalUrl,
+      route: getSafePath(req),
       message: err.message,
     });
     sendCriticalAlert(
       "auth_db_error",
       "Auth Route Database Error",
-      { requestId: req.requestId, route: req.originalUrl, message: err.message },
+      {
+        requestId: req.requestId,
+        route: getSafePath(req),
+        errorCode: err?.code || "DB_ERROR",
+        errorType: err?.name || "Error",
+      },
       { remediable: false }
     ).catch(() => {});
     return res.status(500).send("Server error during registration");
@@ -205,6 +245,18 @@ router.post("/login", async (req, res) => {
 
   const normalizedEmail = normalizeEmail(email);
 
+  const lockState = loginLockout.check(normalizedEmail);
+  if (lockState.locked) {
+    res.setHeader("Retry-After", String(lockState.retryAfterSeconds));
+    logger.warn("auth_login_locked", {
+      requestId: req.requestId,
+      retryAfterSeconds: lockState.retryAfterSeconds,
+    });
+    return res.status(429).json({
+      error: "Too many failed login attempts for this account. Please try again later.",
+    });
+  }
+
   try {
     const userResult = await pool.query(
       `SELECT
@@ -223,10 +275,17 @@ router.post("/login", async (req, res) => {
 
     if (userResult.rows.length === 0) {
       await bcrypt.compare(password, await getDummyHash());
+      const failState = loginLockout.recordFailure(normalizedEmail, req);
       logger.warn("auth_login_failed", {
         requestId: req.requestId,
         reason: "user_not_found",
       });
+      if (failState.locked) {
+        res.setHeader("Retry-After", String(failState.retryAfterSeconds));
+        return res.status(429).json({
+          error: "Too many failed login attempts for this account. Please try again later.",
+        });
+      }
       return res.status(401).json({ error: "Invalid credentials" });
     }
 
@@ -235,11 +294,18 @@ router.post("/login", async (req, res) => {
     // Verify password BEFORE checking is_active to prevent account-status oracle
     const isMatch = await bcrypt.compare(password, user.password_hash);
     if (!isMatch) {
+      const failState = loginLockout.recordFailure(normalizedEmail, req);
       logger.warn("auth_login_failed", {
         requestId: req.requestId,
         userId: user.user_id,
         reason: "invalid_password",
       });
+      if (failState.locked) {
+        res.setHeader("Retry-After", String(failState.retryAfterSeconds));
+        return res.status(429).json({
+          error: "Too many failed login attempts for this account. Please try again later.",
+        });
+      }
       return res.status(401).json({ error: "Invalid credentials" });
     }
 
@@ -252,7 +318,16 @@ router.post("/login", async (req, res) => {
       return res.status(403).json({ error: "Account is inactive." });
     }
 
-    const payload = {
+    loginLockout.recordSuccess(normalizedEmail);
+
+    const tokenVersion = Number(user.token_version ?? 0);
+    // Keep signed JWT minimal (userId + tokenVersion); authMiddleware hydrates mutable claims from DB.
+    const jwtClaims = {
+      userId: user.user_id,
+      tokenVersion,
+    };
+
+    const userProfile = {
       userId: user.user_id,
       role: user.role_name,
       studentId: user.student_id,
@@ -260,10 +335,10 @@ router.post("/login", async (req, res) => {
       name: user.name,
       email: user.email,
       entryDate: user.entry_date,
-      tokenVersion: Number(user.token_version ?? 0),
+      tokenVersion,
     };
 
-    const token = jwt.sign(payload, process.env.JWT_SECRET, {
+    const token = jwt.sign(jwtClaims, process.env.JWT_SECRET, {
       expiresIn: "3h",
       algorithm: "HS256",
     });
@@ -274,17 +349,22 @@ router.post("/login", async (req, res) => {
       role: user.role_name,
     });
 
-    return res.json({ token, user: payload });
+    return res.json({ token, user: userProfile });
   } catch (err) {
     logger.error("auth_login_db_error", {
       requestId: req.requestId,
-      route: req.originalUrl,
+      route: getSafePath(req),
       message: err.message,
     });
     sendCriticalAlert(
       "auth_db_error",
       "Auth Route Database Error",
-      { requestId: req.requestId, route: req.originalUrl, message: err.message },
+      {
+        requestId: req.requestId,
+        route: getSafePath(req),
+        errorCode: err?.code || "DB_ERROR",
+        errorType: err?.name || "Error",
+      },
       { remediable: false }
     ).catch(() => {});
     return res.status(500).send("Server Error during login");
@@ -378,14 +458,19 @@ router.post("/change-password", authMiddleware, async (req, res) => {
     rollbackErr = await safeRollback(client);
     logger.error("auth_change_password_db_error", {
       requestId: req.requestId,
-      route: req.originalUrl,
+      route: getSafePath(req),
       userId,
       message: err.message,
     });
     sendCriticalAlert(
       "auth_db_error",
       "Auth Route Database Error",
-      { requestId: req.requestId, route: req.originalUrl, message: err.message },
+      {
+        requestId: req.requestId,
+        route: getSafePath(req),
+        errorCode: err?.code || "DB_ERROR",
+        errorType: err?.name || "Error",
+      },
       { remediable: false }
     ).catch(() => {});
     return res.status(500).send("Server error changing password");
@@ -393,5 +478,7 @@ router.post("/change-password", authMiddleware, async (req, res) => {
     client.release(rollbackErr || undefined);
   }
 });
+
+router.loginLockout = loginLockout;
 
 module.exports = router;

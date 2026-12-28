@@ -6,6 +6,40 @@ const ONE_HOUR_MS = 60 * 60 * 1000;
 const DISCORD_MAX_CHARS = 1950;
 const MAX_ACTIVE_ALERTS = 100;
 const ACTIVE_ALERT_TTL_MS = 24 * 60 * 60 * 1000;
+const MAX_ALERT_TEXT_LENGTH = 200;
+const EMAIL_VALUE_RE = /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi;
+const CONTROL_CHAR_RE = /[\r\n\t\x00-\x1f\x7f]+/g;
+
+function sanitizeAlertText(value, maxLen = MAX_ALERT_TEXT_LENGTH) {
+  let out = logger.redactAndTruncateString(String(value || ""));
+  out = out.replace(CONTROL_CHAR_RE, " ").replace(EMAIL_VALUE_RE, "[EMAIL_REDACTED]").trim();
+  if (out.length > maxLen) {
+    out = `${out.slice(0, maxLen)}...[truncated]`;
+  }
+  return out;
+}
+
+function sanitizeAlertContext(details) {
+  if (!details || typeof details !== "object" || Array.isArray(details)) {
+    return {};
+  }
+  const base = logger.sanitizeValue(details);
+  if (!base || typeof base !== "object" || Array.isArray(base)) {
+    return {};
+  }
+  const sensitiveTextKeys = new Set(["message", "error", "detail", "stack"]);
+  const out = {};
+  for (const [k, v] of Object.entries(base)) {
+    if (sensitiveTextKeys.has(k.toLowerCase()) && typeof v === "string") {
+      out[k] = sanitizeAlertText(v);
+    } else if (typeof v === "string") {
+      out[k] = v.replace(CONTROL_CHAR_RE, " ").replace(EMAIL_VALUE_RE, "[EMAIL_REDACTED]");
+    } else {
+      out[k] = v;
+    }
+  }
+  return out;
+}
 
 const lastSentAt = new Map();
 const suppressedCounts = new Map();
@@ -67,7 +101,7 @@ function buildEnvelope({
     title,
     timestamp: new Date().toISOString(),
     suppressedCount,
-    context: context || {},
+    context: sanitizeAlertContext(context),
     runbookHint: runbookHint || "",
   };
 }
@@ -344,6 +378,7 @@ module.exports = {
   sendCriticalAlert,
   resolveAlert,
   buildEnvelope,
+  sanitizeAlertContext,
   formatHumanWebhookPayload,
   getActiveAlerts,
   _resetStateForTests,

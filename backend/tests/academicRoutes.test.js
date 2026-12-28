@@ -84,6 +84,11 @@ function installAcademicMockDb() {
     const text = String(sql);
     queries.push({ text, params });
 
+    // M2: internalAuthMiddleware live token_version + is_active check
+    if (text.includes("SELECT COALESCE(token_version, 0) AS token_version, is_active FROM Users")) {
+      return { rows: [{ token_version: 0, is_active: true }] };
+    }
+
     // Student lookup
     if (text.includes("SELECT student_id, name, department, entry_date FROM Students")) {
       if (params[0] === 999) return { rows: [] };
@@ -259,37 +264,39 @@ function installAcademicMockDb() {
   return queries;
 }
 
-test("C4: internalAuthMiddleware fails closed outside test, enforces X-Internal-Key and HS256 Bearer JWT", () => {
+test("C4 & M2: internalAuthMiddleware fails closed outside test, enforces X-Internal-Key, HS256 JWT, and live DB token_version", async () => {
   const origSecret = process.env.INTERNAL_API_SECRET;
   const origEnv = process.env.NODE_ENV;
   const origJwt = process.env.JWT_SECRET;
+  const origQuery = pool.query;
 
   try {
     process.env.JWT_SECRET = TEST_JWT_SECRET;
-    const validToken = signToken({ userId: 10, role: "Student", studentId: 4 });
+    pool.query = async () => ({ rows: [{ token_version: 0, is_active: true }] });
+    const validToken = signToken({ userId: 10, role: "Student", studentId: 4, tokenVersion: 0 });
 
     // 1. Unset INTERNAL_API_SECRET in production -> 503
     delete process.env.INTERNAL_API_SECRET;
     process.env.NODE_ENV = "production";
     let ctx = createFakeReqRes({ headers: { Authorization: `Bearer ${validToken}` } });
-    internalAuthMiddleware(ctx.req, ctx.res, ctx.next);
+    await internalAuthMiddleware(ctx.req, ctx.res, ctx.next);
     assert.equal(ctx.getState().statusCode, 503);
     assert.equal(ctx.getState().nextCalled, false);
 
     // 2. Unset INTERNAL_API_SECRET in development -> 503
     process.env.NODE_ENV = "development";
     ctx = createFakeReqRes({ headers: { Authorization: `Bearer ${validToken}` } });
-    internalAuthMiddleware(ctx.req, ctx.res, ctx.next);
+    await internalAuthMiddleware(ctx.req, ctx.res, ctx.next);
     assert.equal(ctx.getState().statusCode, 503);
 
     // 3. Unset INTERNAL_API_SECRET in test -> bypasses X-Internal-Key ONLY, still enforces JWT
     process.env.NODE_ENV = "test";
     ctx = createFakeReqRes({ headers: {} });
-    internalAuthMiddleware(ctx.req, ctx.res, ctx.next);
+    await internalAuthMiddleware(ctx.req, ctx.res, ctx.next);
     assert.equal(ctx.getState().statusCode, 401);
 
     ctx = createFakeReqRes({ headers: { Authorization: `Bearer ${validToken}` } });
-    internalAuthMiddleware(ctx.req, ctx.res, ctx.next);
+    await internalAuthMiddleware(ctx.req, ctx.res, ctx.next);
     assert.equal(ctx.getState().nextCalled, true);
     assert.equal(ctx.req.user.studentId, 4);
 
@@ -298,42 +305,58 @@ test("C4: internalAuthMiddleware fails closed outside test, enforces X-Internal-
     ctx = createFakeReqRes({
       headers: { "X-Internal-Key": "wrong-key", Authorization: `Bearer ${validToken}` },
     });
-    internalAuthMiddleware(ctx.req, ctx.res, ctx.next);
+    await internalAuthMiddleware(ctx.req, ctx.res, ctx.next);
     assert.equal(ctx.getState().statusCode, 403);
 
     // 5. Missing Authorization / non-Bearer prefix / wrong alg / missing exp -> 401
     ctx = createFakeReqRes({ headers: { "X-Internal-Key": TEST_INTERNAL_KEY } });
-    internalAuthMiddleware(ctx.req, ctx.res, ctx.next);
+    await internalAuthMiddleware(ctx.req, ctx.res, ctx.next);
     assert.equal(ctx.getState().statusCode, 401);
 
     ctx = createFakeReqRes({
       headers: { "X-Internal-Key": TEST_INTERNAL_KEY, Authorization: `Token ${validToken}` },
     });
-    internalAuthMiddleware(ctx.req, ctx.res, ctx.next);
+    await internalAuthMiddleware(ctx.req, ctx.res, ctx.next);
     assert.equal(ctx.getState().statusCode, 401);
 
     const hs384Token = signToken({ userId: 10, role: "Student", studentId: 4 }, { algorithm: "HS384" });
     ctx = createFakeReqRes({
       headers: { "X-Internal-Key": TEST_INTERNAL_KEY, Authorization: `Bearer ${hs384Token}` },
     });
-    internalAuthMiddleware(ctx.req, ctx.res, ctx.next);
+    await internalAuthMiddleware(ctx.req, ctx.res, ctx.next);
     assert.equal(ctx.getState().statusCode, 401);
 
     const noExpToken = signToken({ userId: 10, role: "Student", studentId: 4 }, { expiresIn: null });
     ctx = createFakeReqRes({
       headers: { "X-Internal-Key": TEST_INTERNAL_KEY, Authorization: `Bearer ${noExpToken}` },
     });
-    internalAuthMiddleware(ctx.req, ctx.res, ctx.next);
+    await internalAuthMiddleware(ctx.req, ctx.res, ctx.next);
     assert.equal(ctx.getState().statusCode, 401);
 
-    // 6. Unset JWT_SECRET -> 401
+    // 6. M2: stale tokenVersion and inactive user rejected with 401
+    pool.query = async () => ({ rows: [{ token_version: 2, is_active: true }] });
+    ctx = createFakeReqRes({
+      headers: { "X-Internal-Key": TEST_INTERNAL_KEY, Authorization: `Bearer ${validToken}` },
+    });
+    await internalAuthMiddleware(ctx.req, ctx.res, ctx.next);
+    assert.equal(ctx.getState().statusCode, 401);
+
+    pool.query = async () => ({ rows: [{ token_version: 0, is_active: false }] });
+    ctx = createFakeReqRes({
+      headers: { "X-Internal-Key": TEST_INTERNAL_KEY, Authorization: `Bearer ${validToken}` },
+    });
+    await internalAuthMiddleware(ctx.req, ctx.res, ctx.next);
+    assert.equal(ctx.getState().statusCode, 401);
+
+    // 7. Unset JWT_SECRET -> 401
     delete process.env.JWT_SECRET;
     ctx = createFakeReqRes({
       headers: { "X-Internal-Key": TEST_INTERNAL_KEY, Authorization: `Bearer ${validToken}` },
     });
-    internalAuthMiddleware(ctx.req, ctx.res, ctx.next);
+    await internalAuthMiddleware(ctx.req, ctx.res, ctx.next);
     assert.equal(ctx.getState().statusCode, 401);
   } finally {
+    pool.query = origQuery;
     if (origSecret === undefined) delete process.env.INTERNAL_API_SECRET;
     else process.env.INTERNAL_API_SECRET = origSecret;
     process.env.NODE_ENV = origEnv;
@@ -660,6 +683,9 @@ test("H12 & H5: register disabled by default, Student-only, login oracle-free, c
     return { rows: [] };
   };
 
+  const authRoutes = require("../routes/auth");
+  authRoutes.loginLockout._resetForTests();
+
   const wrongPwInactive = await fetch(`${baseUrl}/api/auth/login`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -683,8 +709,37 @@ test("H12 & H5: register disabled by default, Student-only, login oracle-free, c
   assert.equal(loginOk.status, 200);
   const loginBody = await loginOk.json();
   const decoded = jwt.verify(loginBody.token, TEST_JWT_SECRET, { algorithms: ["HS256"] });
+  // M2: signed login JWT contains minimal claims only; mutable profile lives in loginBody.user & DB hydration
+  assert.equal(decoded.userId, 42);
   assert.equal(decoded.tokenVersion, 3);
-  assert.equal(decoded.email, "student@uni.edu");
+  assert.equal(decoded.email, undefined);
+  assert.equal(decoded.name, undefined);
+  assert.equal(decoded.role, undefined);
+  assert.equal(decoded.entryDate, undefined);
+  assert.equal(decoded.studentId, undefined);
+  assert.equal(decoded.professorId, undefined);
+  assert.equal(loginBody.user.email, "student@uni.edu");
+  assert.equal(loginBody.user.role, "Student");
+  assert.equal(loginBody.user.studentId, 4);
+
+  // 4b. M3: per-email login lockout triggers 429 + Retry-After after 5 failures
+  authRoutes.loginLockout._resetForTests();
+  for (let i = 0; i < 4; i++) {
+    const r = await fetch(`${baseUrl}/api/auth/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ email: "lockout@uni.edu", password: "WrongPassword" }),
+    });
+    assert.equal(r.status, 401);
+  }
+  const locked5 = await fetch(`${baseUrl}/api/auth/login`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ email: "lockout@uni.edu", password: "WrongPassword" }),
+  });
+  assert.equal(locked5.status, 429);
+  assert.ok(locked5.headers.get("retry-after"));
+  authRoutes.loginLockout._resetForTests();
 
   // 5. change-password increments token_version and calls revokeAllUserChannelsAndTokens inside transaction
   const txSteps = [];
@@ -704,9 +759,20 @@ test("H12 & H5: register disabled by default, Student-only, login oracle-free, c
     },
   };
   pool.connect = async () => fakeClient;
+  const hydratedRow = {
+    user_id: 42,
+    email: "student@uni.edu",
+    is_active: true,
+    token_version: 3,
+    role_name: "Student",
+    student_id: 4,
+    professor_id: null,
+    name: "Priya",
+    entry_date: "2022-08-15",
+  };
   pool.query = async (sql) => {
-    if (String(sql).includes("SELECT token_version, is_active FROM Users")) {
-      return { rows: [{ token_version: 3, is_active: true }] };
+    if (String(sql).includes("FROM Users u")) {
+      return { rows: [hydratedRow] };
     }
     return { rows: [] };
   };
@@ -735,20 +801,24 @@ test("H12 & H5: register disabled by default, Student-only, login oracle-free, c
   assert.equal(releasedWith, undefined);
 
   // 6. authMiddleware rejects stale tokenVersion with 401
-  pool.query = async () => ({ rows: [{ token_version: 4, is_active: true }] });
+  pool.query = async () => ({ rows: [{ ...hydratedRow, token_version: 4 }] });
   let ctx = createFakeReqRes({ headers: { Authorization: `Bearer ${loginBody.token}` } });
   await authMiddleware(ctx.req, ctx.res, ctx.next);
   assert.equal(ctx.getState().statusCode, 401);
   assert.equal(ctx.getState().nextCalled, false);
 
-  // authMiddleware accepts matching tokenVersion
-  pool.query = async () => ({ rows: [{ token_version: 3, is_active: true }] });
+  // authMiddleware accepts matching tokenVersion and hydrates mutable claims from DB
+  pool.query = async () => ({ rows: [{ ...hydratedRow, name: "Priya Live", email: "live@uni.edu" }] });
   ctx = createFakeReqRes({ headers: { Authorization: `Bearer ${loginBody.token}` } });
   await authMiddleware(ctx.req, ctx.res, ctx.next);
   assert.equal(ctx.getState().nextCalled, true);
+  assert.equal(ctx.req.user.name, "Priya Live");
+  assert.equal(ctx.req.user.email, "live@uni.edu");
+  assert.equal(ctx.req.user.role, "Student");
+  assert.equal(ctx.req.user.studentId, 4);
 
   // authMiddleware rejects inactive user and non-Bearer scheme
-  pool.query = async () => ({ rows: [{ token_version: 3, is_active: false }] });
+  pool.query = async () => ({ rows: [{ ...hydratedRow, is_active: false }] });
   ctx = createFakeReqRes({ headers: { Authorization: `Bearer ${loginBody.token}` } });
   await authMiddleware(ctx.req, ctx.res, ctx.next);
   assert.equal(ctx.getState().statusCode, 401);

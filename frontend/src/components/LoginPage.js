@@ -166,7 +166,7 @@ const LoginPage = () => {
   };
 
   return (
-    <div className="min-h-screen w-full bg-slate-50 text-slate-900 dark:bg-[#020617] dark:text-slate-100 flex overflow-hidden font-sans transition-colors duration-200">
+    <div className="min-h-dvh w-full bg-slate-50 text-slate-900 dark:bg-[#020617] dark:text-slate-100 flex overflow-y-auto overflow-x-hidden font-sans transition-colors duration-200">
       {/* Top-Right Theme Toggle */}
       <div className="fixed top-5 right-5 z-30">
         <ThemeToggle />
@@ -309,7 +309,7 @@ const LoginPage = () => {
             <button
               type="button"
               onClick={() => setRole("Student")}
-              className={`flex-1 py-2.5 text-sm font-medium z-10 transition-colors duration-200 ${
+              className={`flex-1 py-2.5 min-h-[44px] text-sm font-medium z-10 transition-colors duration-200 ${
                 isStudent
                   ? "text-slate-900 dark:text-white"
                   : "text-slate-500 dark:text-slate-400"
@@ -320,7 +320,7 @@ const LoginPage = () => {
             <button
               type="button"
               onClick={() => setRole("Professor")}
-              className={`flex-1 py-2.5 text-sm font-medium z-10 transition-colors duration-200 ${
+              className={`flex-1 py-2.5 min-h-[44px] text-sm font-medium z-10 transition-colors duration-200 ${
                 !isStudent
                   ? "text-slate-900 dark:text-white"
                   : "text-slate-500 dark:text-slate-400"
@@ -390,7 +390,7 @@ const LoginPage = () => {
             <button
               type="submit"
               disabled={isLoading}
-              className={`w-full py-3.5 text-white font-semibold rounded-xl transition-all flex items-center justify-center gap-2 group shadow-lg disabled:opacity-60 ${
+              className={`w-full py-3.5 min-h-[44px] text-white font-semibold rounded-xl transition-all flex items-center justify-center gap-2 group shadow-lg disabled:opacity-60 ${
                 isStudent
                   ? "bg-indigo-600 hover:bg-indigo-500 shadow-indigo-500/20"
                   : "bg-emerald-600 hover:bg-emerald-500 shadow-emerald-500/20"

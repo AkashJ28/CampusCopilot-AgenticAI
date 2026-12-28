@@ -12,7 +12,7 @@ const ThemeToggle = ({ className = "" }) => {
       onClick={toggleTheme}
       aria-label={isDark ? "Switch to light mode" : "Switch to dark mode"}
       title={isDark ? "Switch to light mode" : "Switch to dark mode"}
-      className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border text-xs font-medium transition-colors
+      className={`inline-flex items-center justify-center gap-2 px-3 py-2 min-h-[44px] min-w-[44px] rounded-lg border text-xs font-medium transition-colors
         bg-white/80 hover:bg-slate-100 border-slate-200 text-slate-700
         dark:bg-slate-900/70 dark:hover:bg-slate-800 dark:border-slate-800 dark:text-slate-300 ${className}`}
     >

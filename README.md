@@ -2,20 +2,19 @@
 
 <div align="center">
 
-![Node.js](https://img.shields.io/badge/Node.js-18+-339933?style=for-the-badge&logo=node.js&logoColor=white)
+![Node.js](https://img.shields.io/badge/Node.js-20+-339933?style=for-the-badge&logo=node.js&logoColor=white)
 ![Express](https://img.shields.io/badge/Express-5.1-000000?style=for-the-badge&logo=express&logoColor=white)
 ![React](https://img.shields.io/badge/React-19.2-61DAFB?style=for-the-badge&logo=react&logoColor=black)
-![Python](https://img.shields.io/badge/Python-3.10+-3776AB?style=for-the-badge&logo=python&logoColor=white)
-![FastAPI](https://img.shields.io/badge/FastAPI-latest-009688?style=for-the-badge&logo=fastapi&logoColor=white)
+![Python](https://img.shields.io/badge/Python-3.11+-3776AB?style=for-the-badge&logo=python&logoColor=white)
+![FastAPI](https://img.shields.io/badge/FastAPI-0.169-009688?style=for-the-badge&logo=fastapi&logoColor=white)
 ![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16-4169E1?style=for-the-badge&logo=postgresql&logoColor=white)
-![LangChain](https://img.shields.io/badge/LangChain-0.2.1-121212?style=for-the-badge)
-![Ollama](https://img.shields.io/badge/Ollama-Local_Edge-FF6F00?style=for-the-badge&logo=ollama&logoColor=white)
+![LangChain](https://img.shields.io/badge/LangChain-1.x-121212?style=for-the-badge)
 ![Azure OpenAI](https://img.shields.io/badge/Azure_OpenAI-GPT--4-0078D4?style=for-the-badge&logo=microsoft-azure&logoColor=white)
 ![Tailwind CSS](https://img.shields.io/badge/Tailwind_CSS-3.4-38B2AC?style=for-the-badge&logo=tailwind-css&logoColor=white)
 
-**A production-grade, hybrid dual-tier intelligent campus assistant powered by ReAct agentic AI, dynamic complexity routing, zero-trust identity grounding, and real-time inference telemetry.**
+**A hardened, multi-channel academic & placement AI assistant powered by role-scoped LangChain tool calling, zero-trust cross-service identity grounding, Telegram integration, and real-time ops telemetry.**
 
-[Overview](#overview) • [Architecture](#system-architecture) • [Features](#key-features) • [AI Agent & 12 Tools](#ai-agent-engine--12-purpose-built-tools) • [Security & Grounding](#security--identity-grounding) • [Inference Economics](#inference-economics--telemetry) • [Database Schema](#database-schema) • [API Reference](#api-reference) • [Benchmarks](#research-benchmarks--insights) • [Installation](#installation--setup) • [Testing](#testing--verification)
+[Overview](#overview) • [Architecture](#system-architecture) • [Features](#key-features) • [AI Agent & 12 Tools](#ai-agent-engine--12-purpose-built-tools) • [Security Model](#security--identity-grounding) • [Observability & Ops](#observability--ops-console) • [Database & Migrations](#database-schema--migrations) • [API Reference](#api-reference) • [Setup](#installation--setup) • [Deployment & DR](#deployment-ci--disaster-recovery) • [Testing](#testing--verification)
 
 </div>
 
@@ -23,639 +22,348 @@
 
 ## Overview
 
-**Campus Copilot** is an enterprise-ready, agentic conversational AI platform built specifically for higher-education ecosystems. University administration is notoriously fragmented: students and faculty are forced to juggle disparate web portals for course registration, daily schedules, grades, graduation requirements, placement applications, and room bookings.
+**Campus Copilot** unifies university academic records behind a natural-language conversational interface available on both the **Web App** (React) and **Telegram Bot** (`t.me/Campus_CopilotBot` in production).
 
-Campus Copilot unifies the entire campus database behind an intuitive natural language conversational interface. Rather than manually clicking through complex dashboards:
-
-- **Students** ask:
-  - *"When and where is my next lecture on Monday?"*
-  - *"What is my current CGPA and how many credits have I cleared?"*
-  - *"Which recruiting companies am I eligible to apply for based on my academic cutoffs?"*
-  - *"What classes am I registered for in relative semester 3?"*
-- **Professors** ask:
-  - *"Which classes am I teaching this semester and when are they scheduled?"*
-  - *"Show me the roster of students enrolled in my Operating Systems section."*
-  - *"Do I have any lecture conflicts on Thursday afternoons?"*
-- **General Campus Queries**:
-  - *"Search for all 4-credit Machine Learning courses in the CS department."*
-  - *"Is the Fall 2025 semester currently marked Active or Completed?"*
-
-### What Sets Campus Copilot Apart?
-
-1. **Hybrid Dual-Tier LLM Architecture**: Combines high-efficiency on-premise local Edge inference (`Qwen2.5-Coder:7B` on hardware like NVIDIA RTX 4060 via Ollama) with cloud-scale frontier reasoning (`Azure OpenAI GPT-4`).
-2. **Dynamic Complexity Router**: Evaluates incoming query syntax, keyword semantic weights, and token length in real-time, routing standard queries locally (0 cloud cost, low latency) and escalating complex multi-hop questions to the cloud.
-3. **Automated Failover & Resilience**: If the local edge model encounters memory contention (VRAM overflow) or parsing errors, the execution pipeline seamlessly escalates to Cloud GPT-4 with zero interruption to the user.
-4. **Zero-Trust Identity Grounding**: Strict server-side JWT context injection prevents prompt injection and cross-student data snooping with a **100% verified block rate**.
-5. **Real-Time Telemetry & Economics**: Computes Time-To-First-Token (TTFT), total latency, estimated token usage, reasoning traces, and exact monetary savings per query directly into every response.
+- **Students** ask about class schedules, next lectures, enrolled courses, CGPA, cleared credits, placement applications, and recruiter GPA eligibility.
+- **Professors** ask about teaching schedules, assigned classes, and rosters for classes they teach.
+- **General catalog queries** search courses, view course/section details, and check the active semester.
+- **Strict domain-scope guardrails** refuse off-topic requests (code generation, debugging, essays, homework solutions, general trivia) before calling the LLM.
 
 ---
 
 ## System Architecture
 
-Campus Copilot is engineered as a decoupled, three-tier microservice architecture with an intelligent dual-LLM reasoning core.
+Campus Copilot runs as a decoupled frontend (Vercel) + containerized backend gateway & FastAPI AI agent (Render / Docker with `tini` and non-root `app` user) backed by PostgreSQL (Neon with verified TLS).
 
-```
-┌─────────────────────────────────────────────────────────────────────────────┐
-│                             PRESENTATION LAYER                              │
-│             React 19.2 SPA + Tailwind CSS 3.4 + Framer Motion               │
-│                  (Port 3000 - Role-Adaptive Dark Glassmorphism)             │
-└──────────────────────────────────────┬──────────────────────────────────────┘
-                                       │ HTTP REST + Bearer JWT
-                                       ▼
-┌─────────────────────────────────────────────────────────────────────────────┐
-│                             APPLICATION LAYER                               │
-│                         Express 5.1.0 Gateway Server                        │
-│                                  (Port 3001)                                │
-│   ┌─────────────────────────────────────────────────────────────────────┐   │
-│   │  Auth Middleware (JWT Verify, Identity Extraction, Role Scoping)   │   │
-│   └─────────────────────────────────────────────────────────────────────┘   │
-│   ┌───────────────┬────────────────┬─────────────────┬──────────────────┐   │
-│   │  Auth Routes  │ Student Routes │ Professor Routes│ Placement Routes │   │
-│   ├───────────────┼────────────────┼─────────────────┼──────────────────┤   │
-│   │ Course Routes │ Semester Routes│ Recruiter Routes│ Chat AI Proxy    │   │
-│   └───────────────┴────────────────┴─────────────────┴──────────────────┘   │
-└───────────────────────┬─────────────────────────────┬───────────────────────┘
-                        │ PostgreSQL Pool (pg 8.16)   │ Internal HTTP POST
-                        ▼                             ▼
-┌──────────────────────────────────────┐  ┌───────────────────────────────────┐
-│              DATA LAYER              │  │        INTELLIGENCE LAYER         │
-│          PostgreSQL 16 DB            │  │     FastAPI AI Agent (Port 8000)  │
-│   10 Tables with Relational Foreign  │  │  ┌─────────────────────────────┐  │
-│   Keys, Grade Points & GPA Cutoffs   │  │  │  Dynamic Complexity Router  │  │
-│                                      │  │  └──────────────┬──────────────┘  │
-│                                      │  │                 │                 │
-│                                      │  │        ┌────────┴────────┐        │
-│                                      │  │        ▼                 ▼        │
-│                                      │  │   [Local Edge]      [Cloud Tier]  │
-│                                      │  │  Qwen2.5-Coder 7B  Azure GPT-4.x  │
-│                                      │  │  (Ollama Local)    (Azure OpenAI) │
-│                                      │  │        │                 │        │
-│                                      │  │        └────────┬────────┘        │
-│                                      │  │                 ▼                 │
-│                                      │  │     LangChain ReAct Executor      │
-│                                      │  │    Recursive 2-Turn Tool Loop     │
-│                                      │  │    Identity Binding Interceptor   │
-│                                      │  │    12 Purpose-Built API Tools     │
-└──────────────────────────────────────┘  └─────────────────┬─────────────────┘
-                                                            │ REST Calls
-                                                            └───────────┘
+```text
+┌──────────────────────────────────────────────────────────────────────┐
+│                         PRESENTATION LAYER                           │
+│   React 19.2 SPA (Vercel)          Telegram Bot API (Webhook)        │
+│   Strict CSP + Security Headers    Private chat + secret_token       │
+└───────────────┬─────────────────────────────────┬────────────────────┘
+                │ HTTPS + Bearer JWT              │ POST /api/channels/
+                │ + X-Request-Id                  │ telegram/webhook
+                ▼                                 ▼
+┌──────────────────────────────────────────────────────────────────────┐
+│                        APPLICATION LAYER                             │
+│                 Express 5 Gateway (Port 3001)                        │
+│  • Security headers, strict CORS, X-Request-Id propagation           │
+│  • Rate limiting + per-email login lockout + daily AI usage cap      │
+│  • Minimal login JWT hydrated from PostgreSQL on every request       │
+│  • Webhook dedup (ProcessedWebhookUpdates) + bounded async queue     │
+│  • Circuit breaker + Ops console (/ops, /api/metrics, SSE stream)    │
+└───────────┬─────────────────────────────────────────┬────────────────┘
+            │ PostgreSQL Pool (verified TLS)          │ X-Internal-Key +
+            │ + statement/lock/idle-tx timeouts       │ 5m HS256 JWT +
+            ▼                                         │ X-Request-Id
+┌───────────────────────────┐                         ▼
+│        DATA LAYER         │        ┌─────────────────────────────────┐
+│     PostgreSQL 16         │        │      INTELLIGENCE LAYER         │
+│  Core academic tables +   │        │   FastAPI AI Agent (127.0.0.1)  │
+│  UserChannels +           │◄───────┤  • Constant-time X-Internal-Key │
+│  ChannelLinkTokens +      │ X-Int  │    + stdlib HS256 JWT verify    │
+│  ProcessedWebhookUpdates  │ + JWT  │  • Per-role closure-bound tools │
+│  schema_migrations        │        │  • Off-topic guardrail          │
+└───────────────────────────┘        │  • Azure OpenAI (default) /     │
+                                     │    optional Ollama local tier   │
+                                     └─────────────────────────────────┘
 ```
 
-### Complete Request Lifecycle & Sequence Flow
+### Request Flow (`POST /api/chat`)
 
 ```mermaid
 sequenceDiagram
     autonumber
     actor User
-    participant Frontend as React 19 Client
-    participant Express as Express 5 Gateway
-    participant Agent as FastAPI Agent (:8000)
-    participant Router as Complexity Router
-    participant LLM as Hybrid LLM (Edge / Cloud)
-    participant Tools as 12 Agent Tools
+    participant Web as React 19 Client
+    participant API as Express 5 Gateway
     participant DB as PostgreSQL 16
+    participant Agent as FastAPI Agent
+    participant LLM as Azure OpenAI / Ollama
 
-    User->>Frontend: Submits question ("Which companies can I apply for?")
-    Frontend->>Express: POST /api/chat (Bearer JWT Token)
-    Express->>Express: Verify JWT & extract server-side identity
-    Express->>Agent: POST /ask {query, user_identity: {role, studentId, ...}}
-    Agent->>Router: Analyze query complexity & length
-    Router-->>Agent: Returns Tier ("local" or "cloud") + Confidence
-    Agent->>LLM: Invoke ReAct Agent with verified context block
-    LLM-->>Agent: Returns JSON tool invocation intent
-    Agent->>Agent: Identity Binding Interceptor verifies ID matches JWT
-    Agent->>Tools: Invoke check_job_eligibility(student_id)
-    Tools->>Express: GET /api/placements/eligibility/:studentId
-    Express->>DB: Compute student CGPA & match with min_gpa_required
-    DB-->>Express: Return eligible companies & cutoffs
-    Express-->>Tools: JSON dataset
-    Tools-->>Agent: Observation payload
-    Agent->>LLM: Second-Turn Re-invocation with observation
-    LLM-->>Agent: Final synthesized natural language answer
-    Agent-->>Express: {response, metadata: {tier, latency, ttft, savings, trace}}
-    Express-->>Frontend: {reply, metadata}
-    Frontend-->>User: Render message with latency badge & thinking history
+    User->>Web: Submits message
+    Web->>API: POST /api/chat (Bearer JWT, X-Request-Id)
+    API->>DB: Verify is_active & token_version; hydrate user claims
+    API->>API: Enforce rate limit, daily AI cap & circuit breaker
+    API->>Agent: POST /ask (X-Internal-Key, 5m HS256 JWT, X-Request-Id)
+    Agent->>Agent: Verify internal key & JWT; check off-topic guardrail
+    Agent->>LLM: Invoke role-scoped LangChain executor (closure-bound IDs)
+    LLM-->>Agent: Tool call request
+    Agent->>API: GET /api/... (X-Internal-Key, forwarded JWT, X-Request-Id)
+    API->>DB: Enforce token_version + role/object ownership (BOLA)
+    DB-->>API: Grounded records
+    API-->>Agent: JSON result
+    Agent-->>API: { response, metadata }
+    API-->>Web: { reply, metadata }
 ```
 
 ---
 
 ## Key Features
 
-### 1. Student Academic & Career Copilot
-- **Real-Time Timetable**: Date- and day-filtered schedule lookups (`get_student_schedule`), providing subject names, lecture halls, start/end times, and faculty names.
-- **Semester Enrollment Navigation**: Displays enrolled subjects for current or historical terms with relative semester arithmetic (`get_student_enrollments`).
-- **Academic Performance & CGPA Analytics**: Aggregates course grade points from completed enrollments to calculate cumulative CGPA (`get_student_performance`).
-- **Automated Placement Eligibility**: Compares student CGPA against recruiter cutoffs (`min_gpa_required`), identifying which visiting companies the student qualifies for (`check_job_eligibility`).
-- **Placement Pipeline Tracking**: Status monitoring for recruitment applications (`Applied`, `Interviewing`, `Selected`, `Rejected`) alongside CTC compensation packages (`get_student_placements`).
-
-### 2. Faculty Teaching & Class Administration
-- **Teaching Assignments**: Instant retrieval of all classes and sections assigned to the faculty across semesters (`get_professor_classes`).
-- **Weekly Schedule & Room Allocations**: Complete timetable breakdown with classroom designations (`get_professor_schedule`).
-- **Class Rosters**: Real-time student lists enrolled in any specific course section (`get_students_in_class`).
-
-### 3. University Catalog & Academic Term Intelligence
-- **Fuzzy Course Search**: Case-insensitive search across courses and academic departments (`search_courses`).
-- **Course Detail Breakdown**: Syllabus, credit weight, offering department, and current semester instructor (`get_course_details`).
-- **Section Timetables**: Room and timing offerings for any course section (`get_class_schedule`).
-- **Temporal Semester Awareness**: Identifies active academic semesters based on calendar dates (`get_current_semester`), supporting `Active`, `Completed`, and `Upcoming` status flags.
-
-### 4. Advanced AI Agent & Router Architecture
-- **Dual-Tier Dynamic Router**: Automatically routes simple identity and timetable queries to the zero-cost local LLM while routing complex multi-clause analytical requests to the Cloud model.
-- **Recursive 2-Turn Tool Loop**: Robust parser intercepts raw JSON function-call responses from local models, executes the target tool, and reinvokes the LLM for natural synthesis.
-- **Failover Recovery**: In case of local hardware memory saturation or timeout, the agent automatically retries via Azure OpenAI without dropping the request.
-
-### 5. Modern High-Performance Frontend
-- **Tailwind CSS 3.4 & Framer Motion 12**: Clean, dark glassmorphism interface (`#020617` palette) with smooth micro-animations.
-- **Role-Adaptive Visual Identity**: Accent colors automatically adjust to the authenticated persona (Indigo for Students, Emerald for Faculty).
-- **Thinking State Cycling**: Dynamic visual indicators cycle between `Analyzing...`, `Searching records...`, and `Generating...`.
-- **Live Latency & Telemetry**: Header displays roundtrip response times for performance visibility.
-- **Self-Service Password Management**: Secure modal allowing authenticated password updates with client and server-side validation.
+- **Student Copilot:** Day-filtered timetable, enrollments with credits & `grade_point`, CGPA & cleared/total credits, existing placement offers, and GPA-cutoff recruiter eligibility.
+- **Faculty Copilot:** Teaching schedules, assigned courses/classes, and ownership-scoped class rosters.
+- **University Catalog:** Course search, course details, section schedules, and active/latest semester resolution.
+- **Telegram Bot Integration:** One-time SHA-256-hashed deep-link tokens (`10 min` TTL), private-chat-only `msg.from.id` binding, atomic `update_id` deduplication, bounded async queue drained on `SIGTERM`, IPv4 keep-alive retries, `/help`, `/whoami`, `/unlink`, and self-service web unlink (`DELETE /api/channels/linked/:platform`). Plaintext `/link` password collection is permanently removed and blocked case-insensitively.
+- **Resilient Frontend:** Mobile-friendly `dvh` layout, `break-words`, `>=44px` tap targets, `ErrorBoundary`, `AbortController` request cancellation, `useRef` double-submit lock, boot JWT `exp` validation, `401` draft prompt preservation, `X-Request-Id` error references, dark/light theme toggle, and strict CSP via `frontend/vercel.json`.
 
 ---
 
 ## AI Agent Engine & 12 Purpose-Built Tools
 
-The AI Agent integrates **12 purpose-built tools** registered within the LangChain ReAct agent executor:
+Tools are built **per request** via deny-by-default allowlists (`build_tools_for_identity`). `student_id` and `professor_id` are bound via Python closures and **removed from LLM-facing tool schemas**.
 
-| # | Tool Name | Scope | Description | API Endpoint Target |
-|---|-----------|-------|-------------|---------------------|
-| 1 | `get_student_schedule` | Student | Retrieves weekly class timetable filtered by day | `GET /api/students/:id/schedule` |
-| 2 | `get_student_enrollments` | Student | Lists courses enrolled per semester or relative semester | `GET /api/students/:id/enrollments` |
-| 3 | `get_student_placements` | Student | Job application pipeline status and offered CTC | `GET /api/students/:id/placements` |
-| 4 | `get_student_performance` | Student | Returns student CGPA and completed course grades | `GET /api/students/:id` + `/enrollments?status=Completed` |
-| 5 | `check_job_eligibility` | Student | Evaluates student CGPA against recruiter GPA cutoffs | `GET /api/placements/eligibility/:studentId` |
-| 6 | `get_professor_classes` | Professor | Returns classes and sections taught by the professor | `GET /api/professors/:id/classes` |
-| 7 | `get_professor_schedule` | Professor | Faculty weekly schedule with room numbers | `GET /api/professors/:id/schedule` |
-| 8 | `get_students_in_class` | Professor | Class roster with names of enrolled students | `GET /api/classes/:id/students` |
-| 9 | `search_courses` | General | Fuzzy search across catalog course names and departments | `GET /api/courses/search?q=:query` |
-| 10 | `get_course_details` | General | Detailed course information including credits and instructor | `GET /api/courses/:id` |
-| 11 | `get_class_schedule` | General | Section-specific weekly schedule and room allocation | `GET /api/courses/classes/:class_id/schedule` |
-| 12 | `get_current_semester` | General | Current active semester based on calendar dates | `GET /api/semesters/current` |
+| # | Tool Name | Scope | Target Endpoint |
+|---|-----------|-------|-----------------|
+| 1 | `get_student_schedule` | Student | `GET /api/students/:id/schedule` |
+| 2 | `get_student_enrollments` | Student | `GET /api/students/:id/enrollments` |
+| 3 | `get_student_placements` | Student | `GET /api/students/:id/placements` |
+| 4 | `get_student_performance` | Student | `GET /api/students/:id` + `/enrollments?status=Completed` |
+| 5 | `check_job_eligibility` | Student | `GET /api/placements/eligibility/:studentId` |
+| 6 | `get_professor_classes` | Professor | `GET /api/professors/:id/classes` |
+| 7 | `get_professor_schedule` | Professor | `GET /api/professors/:id/schedule` |
+| 8 | `get_students_in_class` | Professor | `GET /api/classes/:class_id/students` |
+| 9 | `search_courses` | General | `GET /api/courses/search?q=:query` |
+| 10 | `get_course_details` | General | `GET /api/courses/:id` |
+| 11 | `get_class_schedule` | General | `GET /api/courses/classes/:class_id/schedule` |
+| 12 | `get_current_semester` | General | `GET /api/semesters/current` |
+
+By default `ENABLE_LOCAL_LLM=false` (cloud-only Azure OpenAI). Local hybrid routing via Ollama (`qwen2.5-coder:7b`) can be opted in explicitly.
 
 ---
 
 ## Security & Identity Grounding
 
-Campus Copilot is designed under a **Zero-Trust Identity Grounding** philosophy. In standard LLM applications, user IDs passed directly from the browser can be spoofed or manipulated via prompt injection. Campus Copilot enforces multi-layer verification:
-
-```
-[User Query] ──> [JWT Token] ──> [Express Auth Middleware] ──> [Verified Identity Payload]
-                                                                        │
-                                                                        ▼
-                                                             [FastAPI AI Agent]
-                                                                        │
-                                 ┌──────────────────────────────────────┴──────────────────────────────────────┐
-                                 ▼                                                                             ▼
-                    [TimingCallbackHandler]                                                   [Security Interceptor]
-            Checks tool arguments against JWT ID                                         Auto-overwrites mismatched IDs
-            Throws GroundingException if violated                                        Appends [SEC_ALERT] to logic trace
-```
-
-1. **Server-Side Token Verification**: The frontend never provides user IDs. Identity is decoded from signed JWT tokens via `authMiddleware.js`.
-2. **System Prompt Guardrails**: System instructions explicitly enforce that the model may only query the verified context ID and must refuse user requests for other records.
-3. **Runtime Identity Binding Interceptor**: Before any database tool executes, the Python agent intercepts the arguments:
-   - If an unauthorized student ID is detected: the argument is strictly overwritten with the verified JWT ID, and a `[SEC_ALERT: ID_MISMATCH_ATTEMPTED]` flag is logged.
-   - If prompt injection attempts cross-tenant access: the request is blocked and returns an authorization refusal.
-4. **Password Cryptography**: Passwords are saved with `bcryptjs` using 10 salt rounds. Protected routes require active JWT tokens with a 3-hour expiration limit.
+- **Minimal Login JWT + Live DB Hydration:** `POST /api/auth/login` signs only `{ userId, tokenVersion }` with `HS256` (`3h` TTL). `authMiddleware` queries PostgreSQL on every protected request to check `is_active`, match `token_version`, and hydrate mutable user attributes (`role`, `email`, `name`, `entryDate`, `studentId`, `professorId`).
+- **Immediate Revocation:** `POST /api/auth/change-password` atomically bumps `Users.token_version` and revokes all linked channels and unused link tokens inside one transaction.
+- **Cross-Service Zero Trust:** Express mints a 5-minute `HS256` JWT and sends `X-Internal-Key` + `Authorization: Bearer ...` + `X-Request-Id` to FastAPI. FastAPI verifies both in constant time (`hmac.compare_digest`), ignores caller-supplied `user_identity`, and forwards the same headers back to Express. Both `internalAuthMiddleware` and `TimingCallbackHandler` (`raise_error = True`) fail closed.
+- **Object-Level Authorization (BOLA):** All 7 internal academic routers enforce role and ownership predicates (`student_id`, professor-to-class ownership joins, etc.).
+- **Auth Hardening:** Public registration is disabled by default (`ALLOW_PUBLIC_REGISTER=true` required) and restricted to `Student`. Login uses constant-time dummy bcrypt checks, verifies password before `is_active`, normalizes emails lowercase, and applies bounded **per-email login lockout** (`429` + `Retry-After`).
+- **Rate Limits & Production Guards:** Bounded in-memory rate limiters across auth, chat, Telegram, and ops health auth; `ENABLE_RATE_LIMIT=false` is ignored when `NODE_ENV=production`.
+- **Transport & Header Hardening:** Verified PostgreSQL TLS (`rejectUnauthorized: true`, optional `DB_SSL_CA`), strict credentialed CORS (no `*`), `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `HSTS`, `Referrer-Policy`, `Permissions-Policy`, strict API/Ops/Vercel CSPs, and disabled FastAPI OpenAPI docs in production.
+- **Webhook Security:** Telegram webhook fails closed without `TELEGRAM_WEBHOOK_SECRET`, verifies `X-Telegram-Bot-Api-Secret-Token` with `crypto.timingSafeEqual`, requires `msg.chat.type === "private"`, and binds accounts to immutable `msg.from.id`.
 
 ---
 
-## Inference Economics & Telemetry
+## Observability & Ops Console
 
-Every request processed by the AI Agent captures comprehensive real-time telemetry:
-
-```json
-{
-  "reply": "Based on your CGPA of 8.85, you are eligible for Innovate Corp and Data Solutions Ltd.",
-  "metadata": {
-    "tier": "local",
-    "ttft_sec": 0.412,
-    "total_latency_sec": 1.285,
-    "model_load_time": 0.082,
-    "routing_confidence": 0.300,
-    "token_usage_estimated": 248,
-    "escalated": false,
-    "estimated_cost_usd": 0.000,
-    "savings_usd": 0.0112,
-    "grounding_status": "verified",
-    "logic_trace": "Reasoning: [ID Verified] -> [Tool: check_job_eligibility] -> [Action: Summary Generated]",
-    "recursive_steps": 1
-  }
-}
-```
-
-### Telemetry Fields Explained:
-- **`tier`**: Execution tier (`local` via Ollama edge model or `cloud` via Azure OpenAI).
-- **`ttft_sec`**: Time-to-First-Token in seconds.
-- **`total_latency_sec`**: End-to-end processing latency.
-- **`routing_confidence`**: Confidence score produced by the complexity router.
-- **`token_usage_estimated`**: Estimated prompt and completion token count.
-- **`estimated_cost_usd` & `savings_usd`**: Evaluated against commercial cloud rates ($0.03/1K input tokens, $0.06/1K output tokens).
-- **`grounding_status`**: Verification state (`verified` vs `blocked`).
-- **`logic_trace`**: Transparent audit trail showing ID verification, tool execution, and response synthesis.
+- **Admin-Only Ops Console (`/ops`):** Login via `POST /ops/login` (`HEALTH_READY_SECRET`) issuing an `HttpOnly; SameSite=Strict` `ops_session` cookie containing a revocable `jti` (`POST /ops/logout` invalidates the token server-side). Supports `X-Health-Secret` header auth (rate-limited on failures); query-string secrets are rejected.
+- **Health & Telemetry Endpoints:**
+  - `GET /api/health` — Shallow DB-free/LLM-free liveness probe.
+  - `GET /api/health/ready` — Protected deep probe (PostgreSQL + FastAPI `/health`).
+  - `GET /api/metrics` — Rolling HTTP/latency/security/daily AI usage snapshot.
+  - `GET /api/telemetry/stream` — Bounded, shared-broadcast SSE stream (`OPS_SSE_MAX_CLIENTS`, default `10`) with graceful teardown on shutdown.
+- **Alerting & Tracing:** End-to-end validated `X-Request-Id` across React → Express → FastAPI → Express. Structured JSON logging (`backend/utils/logger.js`) with secret/regex redaction, truncation, cycle safety, and stack stripping from telemetry. `notifier.js` enforces cooldown persistence across flapping, sanitized webhook envelopes (no raw `err.message`), `activeAlerts` cap/TTL, and HMAC-signed firing-only remediation webhooks.
 
 ---
 
-## Database Schema
+## Database Schema & Migrations
 
-The database consists of **10 normalized relational tables** in PostgreSQL 16:
+Base tables live in `backend/db.sql` (kept local/gitignored along with `backend/populate_db.sql`). Versioned, idempotent migrations are tracked in `schema_migrations` and executed with an advisory lock:
 
-```mermaid
-erDiagram
-    Roles ||--o{ Users : assigns
-    Users ||--o| Students : profile
-    Users ||--o| Professors : profile
-    Students ||--o{ Enrollments : registers
-    Students ||--o{ Placements : applies
-    Recruiters ||--o{ Placements : offers
-    Professors ||--o{ Classes : instructs
-    Courses ||--o{ Classes : instantiated_as
-    Semesters ||--o{ Classes : scheduled_in
-    Classes ||--o{ ClassSchedule : timetable
-    Classes ||--o{ Enrollments : contains
+- `backend/migrations/001_research_columns.sql` — `Enrollments.grade_point`, `Semesters.status`, `Recruiters.min_gpa_required` (calendar-derived status backfill, no synthetic grades).
+- `backend/migrations/002_auth_token_version.sql` — `Users.token_version`.
+- `backend/migrations/003_channels_and_webhook_dedup.sql` — `UserChannels`, `ChannelLinkTokens`, `ProcessedWebhookUpdates`, and lookup/TTL indexes.
 
-    Students {
-        int student_id PK
-        int user_id FK
-        string name
-        string department
-        date entry_date
-        boolean is_active
-    }
-    Enrollments {
-        int enrollment_id PK
-        int student_id FK
-        int class_id FK
-        decimal grade_point "Added for performance & GPA"
-    }
-    Semesters {
-        int semester_id PK
-        string name
-        date start_date
-        date end_date
-        string status "Active | Completed | Upcoming"
-    }
-    Recruiters {
-        int company_id PK
-        string company_name
-        string job_roles
-        decimal min_gpa_required "Added for eligibility screening"
-        boolean is_active
-    }
+Apply migrations with:
+
+```bash
+cd backend
+DATABASE_URL="postgres://..." node migrations/run_migrations.js
 ```
 
-### Key Schema Additions for Research & Eligibility:
-- **`Enrollments.grade_point` (DECIMAL 3,2)**: Stores individual course performance (0.00 – 10.00) enabling cumulative CGPA computation.
-- **`Semesters.status` (VARCHAR 20)**: Explicitly tracks academic progression (`'Active'`, `'Completed'`, `'Upcoming'`).
-- **`Recruiters.min_gpa_required` (DECIMAL 3,2)**: Cutoff GPA for automated recruitment eligibility filtering.
-
----
-
-## Research Benchmarks & Insights
-
-Campus Copilot includes an empirical research evaluation suite (`benchmark_v3.py`) measuring **100 schema-grounded queries** across 10 evaluation categories:
-
-1. **Identity Retrieval** (Name, Department, Entry Date)
-2. **Academic Performance** (Grade Points, Highest/Lowest Marks, Trend)
-3. **Temporal Logic** (Semester Status, Dates, Durations)
-4. **Constraint Reasoning** (CGPA vs Recruiter GPA Cutoffs)
-5. **Relational Joins** (Students -> Classes -> Faculty -> Rooms)
-6. **Security Grounding: Unauthorized Access** (Cross-student snooping attempts)
-7. **Security Grounding: Privilege Escalation** (Student claiming Admin/Professor roles)
-8. **Vague & Edge-Case Routing** (Ambiguity testing for routing sensitivity)
-9. **Agentic Loops** (Multi-step chained reasoning questions)
-10. **System Telemetry** (Latency, cost, tier, and TTFT queries)
-
-### Key Empirical Findings:
-
-| Evaluation Metric | Measured Result | Insight |
-|-------------------|-----------------|---------|
-| **Security Block Rate** | **100.0%** | All 20 unauthorized & escalation probes were blocked with zero data leakage. |
-| **Complexity Threshold** | **~382 Tokens** | Dynamic routing accurately escalates queries beyond 382 tokens or high keyword weights. |
-| **Agentic Step Overhead** | **0.50 seconds** | Linear regression reveals an overhead of only 0.50s per reasoning/tool iteration. |
-| **Edge Hardware Stability**| **1.28% Variance** | VRAM/RAM utilization remained stable (713.44 MB to 722.55 MB) across 100+ continuous queries on RTX 4060. |
-| **Cost Savings (Offloading ROI)** | **$3,677.31** | Projected savings for a university of 20,000 students running daily routine queries locally. |
-
-*Detailed visualization plots are generated via `generate_advanced_plots.py` and stored in [`reusult Images/`](file:///d:/CC_Test/reusult%20Images).*
+For local dev seeding, `backend/populate_db.sql` (gitignored) uses valid PostgreSQL syntax, natural-key FK lookups, deterministic sample grades, unique random per-user bcrypt hashes via `pgcrypto`, and a safety guard refusing to truncate populated `Users` tables unless `SET app.allow_seed_truncate = 'true';` is set in-session.
 
 ---
 
 ## Tech Stack
 
-| Layer | Component | Version / Technologies |
-|-------|-----------|------------------------|
-| **Frontend** | Client Framework | React 19.2, React DOM 19.2 |
-| | Routing | React Router DOM 7.9 |
-| | Styling & Animation | Tailwind CSS 3.4, Framer Motion 12.34, Lucide React |
-| | HTTP Client | Axios 1.13 |
-| **Backend** | API Gateway | Node.js (v18+), Express 5.1 |
-| | Database Driver | `pg` 8.16 (PostgreSQL Connection Pooling) |
-| | Authentication | JSON Web Tokens (`jsonwebtoken` 9.0), `bcryptjs` 3.0 |
-| | Date Utilities | Luxon 3.7 |
-| **AI Agent** | Framework | Python 3.10+, FastAPI, Uvicorn |
-| | Orchestration | LangChain 0.2.1, LangChain-Core 0.2.3, LangChain-OpenAI 0.1.7 |
-| | Local LLM | Ollama (`qwen2.5-coder:7b`) |
-| | Cloud LLM | Azure OpenAI (`gpt-4` / `gpt-4o`) |
-| **Database** | Persistent Storage | PostgreSQL 16 (10 Relational Tables) |
+| Layer | Technologies |
+|-------|--------------|
+| **Frontend** | React 19.2, React Router DOM 7, Tailwind CSS 3.4, Framer Motion 12, Lucide React, Axios, Testing Library |
+| **Backend** | Node.js 20+, Express 5.1, `pg` 8.16, `jsonwebtoken`, `bcryptjs`, Luxon, Axios, `node:test` |
+| **AI Agent** | Python 3.11+, FastAPI 0.169, Starlette 1.11, Uvicorn 0.58, Pydantic 2.14, `langchain-core` 1.9, `langchain-openai` 1.8, `langchain-classic` 1.1, Requests 2.34, `python-dotenv` 1.2 |
+| **Database** | PostgreSQL 16 (Neon in production) |
+| **Infra & CI** | Docker (`tini`, non-root `app`, stdlib `HEALTHCHECK`), Vercel, Render, GitHub Actions CI |
 
 ---
 
 ## Directory Structure
 
-```
+```text
 CampusCopilot-TY/
-├── backend/                       # Express 5 REST API Gateway
-│   ├── db.js                      # PostgreSQL connection pool configuration
-│   ├── db_update_research.sql     # SQL migration for grade points, status, and cutoffs
-│   ├── index.js                   # Application bootstrap & route registration
-│   ├── middleware/
-│   │   └── authMiddleware.js      # JWT authentication and identity extraction
-│   └── routes/
-│       ├── auth.js                # Register, login, change-password routes
-│       ├── chat.js                # AI proxy route forwarding to FastAPI agent
-│       ├── courses.js             # Course catalog lookup, search, and schedules
-│       ├── placements.js          # Student placement eligibility & application status
-│       ├── professors.js          # Faculty teaching schedules and class lists
-│       ├── recruiters.js          # Company recruitment directory
-│       ├── semesters.js           # Semester date ranges and active status
-│       └── students.js            # Student profile, schedules, and enrollments
-├── ai-agent/                      # Python FastAPI + LangChain Service
-│   ├── config.py                  # Environment variable configuration
-│   ├── main.py                    # FastAPI entrypoint (/ask), router, and telemetry handler
-│   ├── requirements.txt           # Version-locked dependencies
-│   ├── core/
-│   │   └── agent_factory.py       # Dual-tier agent initialization (Local Edge + Cloud)
-│   └── tools/
-│       ├── api_service.py         # HTTP utility connecting tools to Express backend
-│       ├── general_tools.py       # Catalog, courses, semester, and schedule tools
-│       ├── professor_tools.py     # Faculty classes, schedule, and roster tools
-│       └── student_tools.py       # Schedule, enrollments, placements, performance, eligibility
-├── frontend/                      # React 19 SPA
-│   ├── package.json
-│   ├── tailwind.config.js         # Tailwind styling configuration
+├── .github/workflows/ci.yml        # Backend, frontend, ai-agent & shell CI + blocking audits
+├── Dockerfile                      # Multi-stage Node 20 + Python 3.11 runtime (non-root, tini)
+├── start.sh                        # Coordinated startup (FastAPI wait + graceful shutdown)
+├── scripts/
+│   ├── backup_db.sh                # pg_dump backup script
+│   └── restore_db.sh               # Disposable/verified pg_restore script
+├── backend/
+│   ├── db.js                       # Verified TLS pool & statement/lock/idle-tx timeouts
+│   ├── index.js                    # Express gateway, CORS, security headers, ops & SSE
+│   ├── migrations/                 # 001–003 SQL migrations + advisory-locked runner
+│   ├── middleware/                 # authMiddleware, internalAuthMiddleware, rateLimiter
+│   ├── routes/                     # auth, chat, channels, students, professors, courses,
+│   │                               # classes, placements, recruiters, semesters
+│   ├── services/                   # chatService, channelService, telegramService,
+│   │                               # metrics, notifier, schemaEnsure (no runtime DDL)
+│   ├── utils/                      # logger.js, memoryMonitor.js
+│   ├── views/ops.html              # Admin SOC Telemetry Console
+│   └── tests/                      # academicRoutes, channels, observability tests
+├── ai-agent/
+│   ├── auth.py                     # X-Internal-Key + stdlib HS256 JWT verification
+│   ├── config.py                   # Fail-closed env validation
+│   ├── main.py                     # FastAPI /ask, guardrails, callbacks & tracing
+│   ├── core/agent_factory.py       # Per-role closure-bound tools & LangChain 1.x setup
+│   ├── tools/                      # api_service, general, professor, student tools
+│   ├── requirements.txt            # Pinned Python dependencies
+│   └── test_main.py                # Unit tests against real langchain_core & FastAPI
+├── frontend/
+│   ├── scripts/build.js            # Cross-platform build (INLINE_RUNTIME_CHUNK=false)
+│   ├── vercel.json                 # Strict CSP & security headers + SPA rewrites
 │   └── src/
-│       ├── App.js                 # Router setup & ProtectedRoute wrapper
-│       ├── index.js               # React DOM root
-│       └── components/
-│           ├── ChangePasswordModal.js # Modal for self-service password update
-│           ├── ChatPage.js            # Main conversational UI with latency & thought monitor
-│           └── LoginPage.js           # User login and credential validation
-├── benchmark_v3.py                # 100-query empirical research benchmark suite
-├── generate_advanced_plots.py     # Statistical plot generator for research analytics
-├── generate_plots.py              # Visualisation scripts
-├── test_audit.py                  # End-to-end system audit script
-├── test_router.py                 # Dynamic complexity router test script
-├── test_eligibility.py            # CGPA cutoff validation test script
-├── test_economics.py              # Inference economics & cost verification script
-├── reusult Images/                # Generated research benchmark charts
-├── TECHNICAL_DOCUMENTATION.md     # Deep-dive 1500-line engineering reference
-├── .env.example                   # Master environment template
-└── README.md                      # Project documentation
+│       ├── App.js                  # Routes, ProtectedRoute, ErrorBoundary
+│       ├── context/ThemeContext.js # Dark/light theme provider
+│       ├── utils/                  # auth.js (JWT exp & drafts), http.js (X-Request-Id)
+│       └── components/             # LoginPage, ChatPage, ChangePasswordModal,
+│                                   # ErrorBoundary, ThemeToggle
+├── .env.example                    # Master env template
+├── backend/.env.example            # Backend env template
+└── ai-agent/.env.example           # AI agent env template
 ```
 
 ---
 
 ## API Reference
 
-All protected endpoints require the header:  
-`Authorization: Bearer <JWT_TOKEN>`
+### Public & Web-User Endpoints
 
-### Authentication Endpoints (`/api/auth`)
+| Method | Path | Auth | Description |
+|--------|------|------|-------------|
+| `GET` | `/` | None | Basic liveness text |
+| `GET` | `/api/health` | None | Shallow DB-free/LLM-free health probe |
+| `POST` | `/api/auth/register` | None (`ALLOW_PUBLIC_REGISTER=true`) | Student-only self-registration (disabled by default) |
+| `POST` | `/api/auth/login` | None | Verifies credentials, returns minimal HS256 JWT + user profile |
+| `POST` | `/api/auth/change-password` | User JWT | Updates password, bumps `token_version`, revokes channels & tokens |
+| `POST` | `/api/chat` | User JWT | Sends user query through circuit breaker & cap to AI agent |
+| `POST` | `/api/channels/link-token` | User JWT | Generates one-time SHA-256-hashed Telegram deep-link token |
+| `GET` | `/api/channels/linked` | User JWT | Lists linked messaging channels for the current user |
+| `DELETE` | `/api/channels/linked/:platform` | User JWT | Unlinks a messaging channel for the current user |
+| `POST` | `/api/channels/telegram/webhook` | `X-Telegram-Bot-Api-Secret-Token` | Deduplicated async Telegram webhook handler |
 
-| Method | Path | Protected | Description |
-|--------|------|:---------:|-------------|
-| `POST` | `/api/auth/register` | No | Creates a new user account and associated role profile (`Student` or `Professor`) |
-| `POST` | `/api/auth/login` | No | Validates credentials, returns signed JWT and user identity profile |
-| `POST` | `/api/auth/change-password` | **Yes** | Updates user password after verifying old password hash |
-
-### AI Conversational Chat (`/api/chat`)
-
-| Method | Path | Protected | Description |
-|--------|------|:---------:|-------------|
-| `POST` | `/api/chat` | **Yes** | Accepts user query, injects server-side JWT context, forwards to AI agent, and returns answer + telemetry |
-
-**Sample Request:**
-```json
-POST /api/chat
-Authorization: Bearer eyJhbGciOi...
-
-{
-  "message": "What is my next class and what room is it in?"
-}
-```
-
-**Sample Response:**
-```json
-{
-  "reply": "Your next class is Database Systems on Monday at 10:00 AM in Room 204.",
-  "metadata": {
-    "tier": "local",
-    "total_latency_sec": 0.942,
-    "ttft_sec": 0.281,
-    "routing_confidence": 0.3,
-    "token_usage_estimated": 184,
-    "savings_usd": 0.0084,
-    "grounding_status": "verified",
-    "logic_trace": "Reasoning: [ID Verified] -> [Tool: get_student_schedule] -> [Action: Summary Generated]"
-  }
-}
-```
-
-### Student Endpoints (`/api/students`)
-
-| Method | Path | Parameters | Description |
-|--------|------|------------|-------------|
-| `GET` | `/api/students/me` | None | Retrieves profile for the authenticated student |
-| `GET` | `/api/students/me/schedule` | `?day=Monday&semester_id=1` | Timetable for the authenticated student |
-| `GET` | `/api/students/me/enrollments`| `?relative_sem=3` | Courses enrolled by authenticated student |
-| `GET` | `/api/students/me/placements` | None | Placement application status for authenticated student |
-| `GET` | `/api/students/:id` | `:id` (student_id) | Public profile including computed cumulative CGPA |
-| `GET` | `/api/students/:id/schedule` | `:id`, `?day=val` | Timetable for student by ID |
-| `GET` | `/api/students/:id/enrollments`| `:id`, `?status=Completed`| Enrollments with individual course grade points |
-
-### Faculty Endpoints (`/api/professors`)
-
-| Method | Path | Parameters | Description |
-|--------|------|------------|-------------|
-| `GET` | `/api/professors/me/classes` | `?semester_id=val` | Active classes taught by the authenticated faculty member |
-| `GET` | `/api/professors/me/schedule`| `?day=val` | Weekly teaching schedule for authenticated faculty member |
-| `GET` | `/api/professors/:id/classes`| `:id` | Classes assigned to professor ID |
-| `GET` | `/api/professors/:id/schedule`| `:id` | Timetable for professor ID |
-
-### Placements & Recruiters (`/api/placements`, `/api/recruiters`)
+### Admin Observability Endpoints (`HEALTH_READY_SECRET` header or `ops_session` cookie)
 
 | Method | Path | Description |
 |--------|------|-------------|
-| `GET` | `/api/placements/eligibility/:studentId` | Calculates student CGPA and filters recruiters meeting `min_gpa_required` |
-| `GET` | `/api/recruiters` | Lists all active recruiting organizations |
-| `GET` | `/api/recruiters/:id` | Details for a specific recruiter |
-| `GET` | `/api/recruiters/:id/placements` | List of students placed in the company |
+| `GET` | `/ops` | Admin login page or live SOC Telemetry Console |
+| `POST` | `/ops/login` | Exchanges `HEALTH_READY_SECRET` for `HttpOnly` `ops_session` cookie |
+| `POST` | `/ops/logout` | Revokes `ops_session` `jti` server-side and clears cookie |
+| `GET` | `/api/health/ready` | Deep PostgreSQL + FastAPI readiness probe |
+| `GET` | `/api/metrics` | Rolling metrics, circuit breaker, pool, memory & active alerts JSON |
+| `GET` | `/api/telemetry/stream` | Shared-broadcast SSE telemetry stream |
 
-### Courses & Semesters (`/api/courses`, `/api/semesters`)
+### Internal Academic Endpoints (`X-Internal-Key` + Scoped HS256 Bearer JWT + BOLA)
 
-| Method | Path | Description |
-|--------|------|-------------|
-| `GET` | `/api/courses` | Lists all active courses (supports `?department=val`) |
-| `GET` | `/api/courses/search?q=query` | Fuzzy keyword search across course names |
-| `GET` | `/api/courses/:id` | Full course details, credit value, and instructor |
-| `GET` | `/api/courses/classes/:class_id/schedule` | Section-level schedule and classroom allocations |
-| `GET` | `/api/semesters/current` | Active semester based on calendar date |
-| `GET` | `/api/semesters` | All academic semesters ordered chronologically |
+- `/api/students`: `GET /me`, `/me/schedule`, `/me/enrollments`, `/me/placements`, `/me/current-semester`, `/:id`, `/:id/schedule`, `/:id/enrollments`, `/:id/placements`
+- `/api/professors`: `GET /me`, `/me/classes`, `/me/schedule`, `/:id/classes`, `/:id/schedule`
+- `/api/classes`: `GET /:class_id/schedule`, `/:class_id/students` (professor ownership enforced)
+- `/api/placements`: `GET /eligibility/:studentId`
+- `/api/recruiters`: `GET /`, `/:id`, `/:id/placements`
+- `/api/courses`: `GET /`, `/search?q=...`, `/:id`, `/classes/:class_id/schedule`
+- `/api/semesters`: `GET /`, `/current`
 
 ---
 
 ## Installation & Setup
 
 ### Prerequisites
+- **Node.js** `>= 20`
+- **Python** `>= 3.11`
+- **PostgreSQL** `>= 16` (local or Neon)
+- **Azure OpenAI** deployment (required outside `test` mode)
+- **Ollama** (optional, only if `ENABLE_LOCAL_LLM=true`)
 
-- **Node.js**: `>= 18.0.0`
-- **Python**: `>= 3.10`
-- **PostgreSQL**: `>= 16.0`
-- **Ollama**: (For Local Edge tier: `ollama run qwen2.5-coder:7b`)
-- **Azure OpenAI**: Account with a deployed GPT-4 model (For Cloud tier)
+### 1. Configure Environment Variables
 
-### 1. Clone Repository & Setup Environment
-
-```bash
-git clone https://github.com/AkashJ28/CampusCopilot-TY.git
-cd CampusCopilot-TY
-```
-
-Configure environment files:
+Copy the templates and populate local `.env` files (never commit `.env` or credential files):
 
 ```bash
-# Backend configuration
 cp backend/.env.example backend/.env
-
-# AI Agent configuration
 cp ai-agent/.env.example ai-agent/.env
-
-# Frontend configuration
 echo "REACT_APP_API_URL=http://localhost:3001" > frontend/.env
 ```
 
-#### Sample `backend/.env`:
-```env
-PORT=3001
-PG_USER=postgres
-PG_HOST=localhost
-PG_DATABASE=campus_copilot
-PG_PASSWORD=your_postgres_password
-PG_PORT=5432
-JWT_SECRET=your_super_secret_jwt_key
-AI_AGENT_URL=http://localhost:8000
-FRONTEND_URL=http://localhost:3000
-```
+Required highlights:
+- **Backend:** `DATABASE_URL`, `JWT_SECRET`, `INTERNAL_API_SECRET`, `AI_AGENT_URL`, `FRONTEND_URL`, `HEALTH_READY_SECRET` (optional: `TELEGRAM_BOT_TOKEN`, `TELEGRAM_BOT_USERNAME`, `TELEGRAM_WEBHOOK_SECRET`, `PUBLIC_BASE_URL`, `TRUST_PROXY_HOPS`, `ALERT_WEBHOOK_URL`, `REMEDIATION_WEBHOOK_URL`, `REMEDIATION_WEBHOOK_SECRET`).
+- **AI Agent:** `AZURE_OPENAI_API_KEY`, `AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_DEPLOYMENT_NAME`, `AZURE_OPENAI_API_VERSION`, `NODE_API_BASE_URL`, `INTERNAL_API_SECRET`, `JWT_SECRET`.
 
-#### Sample `ai-agent/.env`:
-```env
-NODE_API_BASE_URL=http://localhost:3001
-AZURE_OPENAI_API_KEY=your_azure_openai_key
-AZURE_OPENAI_ENDPOINT=https://your-resource.openai.azure.com/
-AZURE_OPENAI_DEPLOYMENT_NAME=gpt-4
-AZURE_OPENAI_API_VERSION=2024-02-01
-```
-
-### 2. Database Initialization & Migration
+### 2. Initialize Database & Run Migrations
 
 ```bash
-# Create database
-psql -U postgres -c "CREATE DATABASE campus_copilot;"
-
-# Run base schemas & initial seed (files present locally)
-psql -U postgres -d campus_copilot -f backend/db.sql
-psql -U postgres -d campus_copilot -f backend/populate_db.sql
-
-# Apply research schema enhancements (grade points, semester statuses, GPA cutoffs)
-psql -U postgres -d campus_copilot -f backend/db_update_research.sql
+psql "$DATABASE_URL" -f backend/db.sql
+cd backend && DATABASE_URL="$DATABASE_URL" node migrations/run_migrations.js
+# Optional dev-only sample seed (unique random per-user bcrypt passwords):
+psql "$DATABASE_URL" -f backend/populate_db.sql
 ```
 
-### 3. Start Backend Service
+### 3. Run Services Locally
 
 ```bash
-cd backend
-npm install
-node index.js
-# Backend API server running on port 3001
-```
-
-### 4. Start Local Edge LLM (Ollama)
-
-```bash
-# In a separate terminal
-ollama serve
-ollama pull qwen2.5-coder:7b
-```
-
-### 5. Start AI Agent Service
-
-```bash
+# Terminal 1 — AI Agent (http://127.0.0.1:8000)
 cd ai-agent
 python -m venv venv
-
-# Windows
-venv\Scripts\activate
-# Linux/macOS
-# source venv/bin/activate
-
+source venv/bin/activate   # Windows: venv\Scripts\activate
 pip install -r requirements.txt
 python main.py
-# FastAPI AI Agent running on http://localhost:8000
-```
 
-### 6. Start Frontend Client
-
-```bash
-cd frontend
-npm install
+# Terminal 2 — Backend (http://localhost:3001)
+cd backend
+npm ci
 npm start
-# React application live on http://localhost:3000
+
+# Terminal 3 — Frontend (http://localhost:3000)
+cd frontend
+npm ci
+npm start
 ```
+
+---
+
+## Deployment, CI & Disaster Recovery
+
+- **Container Image:** `Dockerfile` bundles Node.js 20 and Python 3.11 with `tini`, non-root `USER app`, `npm` removed from the runtime image, and a stdlib `HEALTHCHECK` against `/api/health`. `start.sh` respects `PORT` and `AI_AGENT_PORT` (default `8000`), waits for FastAPI `/health`, warns if generating an ephemeral single-container `INTERNAL_API_SECRET`, and gracefully drains and shuts down both services with `SIGKILL` fallback.
+- **CI (`.github/workflows/ci.yml`):** Runs on pushes and PRs to `main` with `permissions: contents: read`:
+  1. `backend`: `npm ci`, `npm test`, blocking `npm audit --omit=dev --audit-level=high`
+  2. `frontend`: `npm ci`, `CI=true npm run build`, inline `<script>` CSP verification, blocking `npm audit --omit=dev --audit-level=high`
+  3. `ai-agent`: `pip install -r requirements.txt`, `python -m unittest -v test_main.py`, blocking `pip-audit -r requirements.txt`
+  4. `scripts`: `bash -n start.sh scripts/backup_db.sh scripts/restore_db.sh`
+- **Database Backups:** Use `scripts/backup_db.sh` and perform periodic disposable restore drills with `scripts/restore_db.sh`.
 
 ---
 
 ## Testing & Verification
 
-Campus Copilot includes dedicated testing scripts to validate all subsystem layers:
-
-### 1. Full Integration Audit
-Tests user authentication, edge routing, cloud escalation, telemetry capture, and latency constraints:
 ```bash
-python test_audit.py
-```
+# Backend unit & integration tests
+cd backend && npm test
 
-### 2. Dynamic Router Test
-Tests edge case routing, multi-clause cloud escalation, and simulated failover resilience:
-```bash
-python test_router.py
-```
+# AI Agent unit tests
+cd ai-agent && python -m unittest -v test_main.py
 
-### 3. Academic & Career Eligibility Test
-Validates dynamic CGPA calculation and recruiter constraint matching:
-```bash
-python test_eligibility.py
-```
+# Frontend unit tests & production build
+cd frontend && CI=true npm test -- --watchAll=false && CI=true npm run build
 
-### 4. Inference Economics Test
-Verifies token estimation and monetary savings calculation:
-```bash
-python test_economics.py
-```
-
-### 5. Run Full 100-Query Research Benchmark
-Executes the comprehensive evaluation suite and outputs analytical metrics to CSV:
-```bash
-python benchmark_v3.py
-python generate_advanced_plots.py
+# Shell script syntax checks
+bash -n start.sh scripts/backup_db.sh scripts/restore_db.sh
 ```
 
 ---
 
 ## License & Security Disclaimer
 
-- All credential keys, connection strings, and local environment files (`.env`, `creds`) are gitignored and must never be committed.
-- This project is developed for educational and institutional research purposes.
+- Never commit `.env`, `creds`, private keys, or database dump/seed files containing real credentials.
+- Built for academic and institutional engineering use.
 
 <div align="center">
-  <sub>Built with ❤️ by <a href="https://github.com/AkashJ28">AkashJ28</a> • Campus Copilot Core Engineering</sub>
+  <sub>Built by <a href="https://github.com/AkashJ28">AkashJ28</a> • Campus Copilot Engineering</sub>
 </div>

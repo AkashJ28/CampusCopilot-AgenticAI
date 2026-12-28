@@ -99,7 +99,10 @@ pool.on("error", (err) => {
   sendCriticalAlert(
     "postgres_pool_error",
     "PostgreSQL Pool Error",
-    { message: err.message },
+    {
+      errorCode: err?.code || "PG_POOL_ERROR",
+      errorType: err?.name || "Error",
+    },
     { remediable: false, runbookHint: "Check Neon/PostgreSQL connectivity and pool limits." }
   ).catch(() => {});
 });

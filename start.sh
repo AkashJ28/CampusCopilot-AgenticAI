@@ -2,12 +2,14 @@
 set -euo pipefail
 
 export PORT="${PORT:-3001}"
-export AI_AGENT_URL="${AI_AGENT_URL:-http://127.0.0.1:8000}"
+export AI_AGENT_PORT="${AI_AGENT_PORT:-8000}"
+export AI_AGENT_URL="${AI_AGENT_URL:-http://127.0.0.1:${AI_AGENT_PORT}}"
 export NODE_API_BASE_URL="${NODE_API_BASE_URL:-http://127.0.0.1:${PORT}}"
 export ENABLE_LOCAL_LLM="${ENABLE_LOCAL_LLM:-false}"
 
 # Generate a shared internal secret per container boot if not explicitly provided
 if [ -z "${INTERNAL_API_SECRET:-}" ]; then
+  echo "WARN: INTERNAL_API_SECRET is unset; generating ephemeral per-boot secret (single-container only). Set INTERNAL_API_SECRET explicitly for multi-replica deployments." >&2
   export INTERNAL_API_SECRET="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
 fi
 
@@ -70,7 +72,7 @@ trap 'cleanup 143' SIGTERM
 trap 'cleanup 130' SIGINT
 
 cd /app/ai-agent
-uvicorn main:app --host 127.0.0.1 --port 8000 --workers 1 &
+uvicorn main:app --host 127.0.0.1 --port "$AI_AGENT_PORT" --workers 1 &
 AGENT_PID=$!
 
 # Wait up to 30s for FastAPI /health before starting Node.js
@@ -83,7 +85,7 @@ for _ in $(seq 1 30); do
     cleanup
     exit "$EXIT_CODE"
   fi
-  if CHECK_URL="http://127.0.0.1:8000/health" python3 -c 'import os, sys, urllib.request; r = urllib.request.urlopen(os.environ["CHECK_URL"], timeout=2); sys.exit(0 if r.status == 200 else 1)' 2>/dev/null; then
+  if CHECK_URL="http://127.0.0.1:${AI_AGENT_PORT}/health" python3 -c 'import os, sys, urllib.request; r = urllib.request.urlopen(os.environ["CHECK_URL"], timeout=2); sys.exit(0 if r.status == 200 else 1)' 2>/dev/null; then
     READY=1
     break
   fi

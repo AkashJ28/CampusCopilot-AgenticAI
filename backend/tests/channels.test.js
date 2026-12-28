@@ -561,8 +561,23 @@ test("channels routes (C6, H2, H3, H5): fail-closed auth, dedup, async 200 ACK, 
   let forceAsyncError = false;
 
   pool.query = async (sql, params) => {
-    if (sql.includes("SELECT token_version, is_active FROM Users")) {
-      return { rows: [{ token_version: 0, is_active: true }], rowCount: 1 };
+    if (sql.includes("FROM Users u") && sql.includes("token_version")) {
+      return {
+        rows: [
+          {
+            user_id: params[0],
+            email: "student@uni.edu",
+            is_active: true,
+            token_version: 0,
+            role_name: "Student",
+            student_id: 4,
+            professor_id: null,
+            name: "Priya",
+            entry_date: "2022-08-15",
+          },
+        ],
+        rowCount: 1,
+      };
     }
     return origPoolQuery.call(pool, sql, params);
   };

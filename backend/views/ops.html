@@ -755,6 +755,7 @@
     });
 
     document.getElementById("btn-logout").addEventListener("click", async () => {
+      if (typeof es !== "undefined" && es) es.close();
       await fetch("/ops/logout", { method: "POST" }).catch(() => {});
       window.location.reload();
     });

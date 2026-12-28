@@ -34,9 +34,24 @@ function getUtcDateKey() {
 let dailyTokens = {
   date: getUtcDateKey(),
   requests: 0,
+  completedRequests: 0,
   tokenUsageEstimated: 0,
   estimatedCostUsd: 0,
 };
+
+function ensureDailyTokensCurrent() {
+  const today = getUtcDateKey();
+  if (dailyTokens.date !== today) {
+    dailyTokens = {
+      date: today,
+      requests: 0,
+      completedRequests: 0,
+      tokenUsageEstimated: 0,
+      estimatedCostUsd: 0,
+    };
+  }
+  return dailyTokens;
+}
 
 function pruneOldEvents(now) {
   const cutoff = now - ONE_HOUR_MS;
@@ -56,25 +71,39 @@ function recordHttpStatus(statusCode, latencyMs = null) {
   if (httpEvents.length > MAX_HTTP_EVENTS) {
     httpEvents.splice(0, httpEvents.length - MAX_HTTP_EVENTS);
   }
-  if (statusCode === 403) {
-    securityStats.corsRejections += 1;
-  }
 }
 
-function recordChatCompletion({ latencyMs, tokens = 0, costUsd = 0 }) {
-  const today = getUtcDateKey();
-  if (dailyTokens.date !== today) {
-    dailyTokens = {
-      date: today,
-      requests: 0,
-      tokenUsageEstimated: 0,
-      estimatedCostUsd: 0,
-    };
+function recordCorsRejection() {
+  securityStats.corsRejections += 1;
+}
+
+function recordSecuritySignal(kind) {
+  if (kind === "rateLimitBurst") securityStats.rateLimitBursts += 1;
+  else if (kind === "idMismatchBlock") securityStats.idMismatchBlocks += 1;
+  else if (kind === "corsRejection") securityStats.corsRejections += 1;
+  else if (kind === "authFailure") securityStats.authFailures += 1;
+  else if (kind === "upstreamError") securityStats.upstreamErrors += 1;
+}
+
+function recordChatAttempt() {
+  const tokens = ensureDailyTokensCurrent();
+  tokens.requests += 1;
+}
+
+function recordChatCompletion({
+  latencyMs,
+  tokens = 0,
+  costUsd = 0,
+  incrementRequest = false,
+}) {
+  const daily = ensureDailyTokensCurrent();
+  if (incrementRequest) {
+    daily.requests += 1;
   }
-  dailyTokens.requests += 1;
-  dailyTokens.tokenUsageEstimated += Number(tokens) || 0;
-  dailyTokens.estimatedCostUsd = Number(
-    (dailyTokens.estimatedCostUsd + (Number(costUsd) || 0)).toFixed(6)
+  daily.completedRequests += 1;
+  daily.tokenUsageEstimated += Number(tokens) || 0;
+  daily.estimatedCostUsd = Number(
+    (daily.estimatedCostUsd + (Number(costUsd) || 0)).toFixed(6)
   );
 
   if (Number.isFinite(latencyMs)) {
@@ -91,10 +120,6 @@ function trackSecuritySignals(entry) {
     securityStats.authFailures += 1;
   } else if (ev === "ai_agent_upstream_error" || ev === "ai_agent_unreachable") {
     securityStats.upstreamErrors += 1;
-  } else if (ev === "alert_firing") {
-    const key = entry.envelope?.alertKey;
-    if (key && key.startsWith("rate_limit_burst")) securityStats.rateLimitBursts += 1;
-    else if (key === "security_id_mismatch") securityStats.idMismatchBlocks += 1;
   }
 }
 
@@ -169,11 +194,7 @@ function getMetricsSnapshot() {
   pruneOldEvents(now);
 
   const sortedLatencies = [...chatLatencies].sort((a, b) => a - b);
-  const today = getUtcDateKey();
-  const tokenStats =
-    dailyTokens.date === today
-      ? { ...dailyTokens }
-      : { date: today, requests: 0, tokenUsageEstimated: 0, estimatedCostUsd: 0 };
+  const tokenStats = { ...ensureDailyTokensCurrent() };
 
   const parsedCap = Number(process.env.DAILY_CHAT_LIMIT);
   const dailyLimit =
@@ -207,6 +228,7 @@ function _resetMetricsForTests() {
   dailyTokens = {
     date: getUtcDateKey(),
     requests: 0,
+    completedRequests: 0,
     tokenUsageEstimated: 0,
     estimatedCostUsd: 0,
   };
@@ -214,6 +236,9 @@ function _resetMetricsForTests() {
 
 module.exports = {
   recordHttpStatus,
+  recordCorsRejection,
+  recordSecuritySignal,
+  recordChatAttempt,
   recordChatCompletion,
   recordTelemetryEvent,
   subscribeTelemetry,

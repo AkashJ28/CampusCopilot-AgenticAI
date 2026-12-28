@@ -3,7 +3,12 @@ const jwt = require("jsonwebtoken");
 require("dotenv").config();
 const logger = require("../utils/logger");
 const { sendCriticalAlert, resolveAlert } = require("./notifier");
-const { recordChatCompletion } = require("./metrics");
+const {
+  recordChatAttempt,
+  recordChatCompletion,
+  recordSecuritySignal,
+} = require("./metrics");
+const { isRateLimitDisabled } = require("../middleware/rateLimiter");
 
 const MAX_MESSAGE_LENGTH = 2000;
 
@@ -88,10 +93,10 @@ function getDailyUsageState() {
   return dailyUsage;
 }
 
-/**
- * Forward a user query to the FastAPI AI Agent with circuit breaking,
- * daily cost caps, zero-trust identity injection, and telemetry.
- */
+function getDailyUsageSnapshot() {
+  const usage = getDailyUsageState();
+  return { date: usage.date, count: usage.count };
+}
 async function askAgent({ user, message, requestId }) {
   if (typeof message !== "string" || message.trim().length === 0) {
     return { ok: false, statusCode: 400, error: "A message is required." };
@@ -154,7 +159,7 @@ async function askAgent({ user, message, requestId }) {
   // Enforce DAILY_CHAT_LIMIT before acquiring halfOpenInFlight so a 429 never deadlocks half-open state.
   let usage = null;
   let dailyLimit = 0;
-  if (process.env.ENABLE_RATE_LIMIT !== "false") {
+  if (!isRateLimitDisabled()) {
     const parsedLimit = Number(process.env.DAILY_CHAT_LIMIT);
     dailyLimit =
       Number.isFinite(parsedLimit) && parsedLimit > 0 ? parsedLimit : 150;
@@ -222,6 +227,7 @@ async function askAgent({ user, message, requestId }) {
 
   const agentStartMs = Date.now();
   try {
+    recordChatAttempt();
     if (usage) {
       usage.count += 1;
       const warnThreshold = Math.floor(dailyLimit * 0.8);
@@ -359,6 +365,7 @@ async function askAgent({ user, message, requestId }) {
     }).catch(() => {});
 
     if (metadata?.security_event === "id_mismatch") {
+      recordSecuritySignal("idMismatchBlock");
       sendCriticalAlert(
         "security_id_mismatch",
         "Unauthorized ID Access Attempt Blocked",
@@ -441,7 +448,8 @@ async function askAgent({ user, message, requestId }) {
         requestId,
         status,
         aiAgentLatencyMs,
-        message: err.message,
+        errorCode: err?.code || "NETWORK_ERROR",
+        errorType: err?.name || "Error",
       },
       {
         severity: "CRITICAL",
@@ -474,5 +482,6 @@ function _resetForTests() {
 module.exports = {
   askAgent,
   getCircuitBreakerState,
+  getDailyUsageSnapshot,
   _resetForTests,
 };

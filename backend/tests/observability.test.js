@@ -630,7 +630,40 @@ test("app: /api/health (DB-free), /api/health/ready (200/503), and global JSON e
   const chunk = new TextDecoder().decode(value);
   assert.ok(chunk.includes("event: snapshot"));
   assert.ok(chunk.includes("circuitBreaker"));
-  await reader.cancel();
+
+  // 10b. M16: SSE connection cap returns 503 when saturated; closeAllSseClients cleans up (M4)
+  const prevMaxSse = process.env.OPS_SSE_MAX_CLIENTS;
+  process.env.OPS_SSE_MAX_CLIENTS = "1";
+  try {
+    const cappedRes = await fetch(`${baseUrl}/api/telemetry/stream`, {
+      headers: { Cookie: cookieHeader },
+    });
+    assert.equal(cappedRes.status, 503);
+    assert.equal(app.getActiveSseClientCount(), 1);
+    app.closeAllSseClients();
+    assert.equal(app.getActiveSseClientCount(), 0);
+  } finally {
+    if (prevMaxSse === undefined) delete process.env.OPS_SSE_MAX_CLIENTS;
+    else process.env.OPS_SSE_MAX_CLIENTS = prevMaxSse;
+    await reader.cancel().catch(() => {});
+  }
+
+  // 10c. M16: ops_session carries jti (3 parts) and /ops/logout revokes it server-side
+  const sessionValue = cookieHeader.slice("ops_session=".length);
+  assert.equal(sessionValue.split(".").length, 3);
+  const logoutRes = await fetch(`${baseUrl}/ops/logout`, {
+    method: "POST",
+    headers: { Cookie: cookieHeader, Origin: baseUrl },
+  });
+  assert.equal(logoutRes.status, 200);
+  const replayOps = await httpRequest(`${baseUrl}/ops`, {
+    headers: { Cookie: cookieHeader },
+  });
+  assert.equal(replayOps.status, 401);
+  const replayMetrics = await httpRequest(`${baseUrl}/api/metrics`, {
+    headers: { Cookie: cookieHeader },
+  });
+  assert.equal(replayMetrics.status, 401);
 
   // 11. H14 fail-closed: if HEALTH_READY_SECRET is unset in any non-test env, all ops endpoints return 401
   const prevNodeEnv = process.env.NODE_ENV;
@@ -685,35 +718,120 @@ test("app: /api/health (DB-free), /api/health/ready (200/503), and global JSON e
 
 test("metrics: percentile math (p50/p95), 200-event cap, timeline, and security counters", () => {
   metrics._resetMetricsForTests();
+  // M15: arbitrary 403s must NOT count as corsRejections
   metrics.recordHttpStatus(403, 12);
   metrics.recordHttpStatus(200, 25);
+  metrics.recordCorsRejection();
   for (let i = 1; i <= 100; i++) {
+    metrics.recordChatAttempt();
     metrics.recordChatCompletion({ latencyMs: i * 10, tokens: 10, costUsd: 0.001 });
   }
   for (let i = 1; i <= 220; i++) {
     metrics.recordTelemetryEvent({ timestamp: "t", level: "INFO", event: `ev_${i}` });
   }
   metrics.recordTelemetryEvent({ timestamp: "t", level: "WARN", event: "auth_login_failed" });
-  metrics.recordTelemetryEvent({
-    timestamp: "t",
-    level: "WARN",
-    event: "alert_firing",
-    envelope: { alertKey: "rate_limit_burst" },
-  });
+  metrics.recordSecuritySignal("rateLimitBurst");
+  metrics.recordSecuritySignal("idMismatchBlock");
 
   const snap = metrics.getMetricsSnapshot();
   assert.equal(snap.chatLatencyMs.samples, 100);
   assert.equal(snap.chatLatencyMs.p50, 500);
   assert.equal(snap.chatLatencyMs.p95, 950);
   assert.equal(snap.dailyAiUsage.requests, 100);
+  assert.equal(snap.dailyAiUsage.completedRequests, 100);
   assert.equal(snap.dailyAiUsage.tokenUsageEstimated, 1000);
   assert.equal(snap.recentEvents.length, 200);
-  assert.equal(snap.recentEvents[0].envelope.alertKey, "rate_limit_burst");
   assert.equal(snap.timeline.length, 30);
   assert.equal(snap.security.corsRejections, 1);
   assert.equal(snap.security.authFailures, 1);
   assert.equal(snap.security.rateLimitBursts, 1);
+  assert.equal(snap.security.idMismatchBlocks, 1);
   metrics._resetMetricsForTests();
+});
+
+test("M3 & M6: production ENABLE_RATE_LIMIT guard, maxKeys cap, TRUST_PROXY_HOPS, and alert envelope sanitization", async (t) => {
+  const fs = require("node:fs");
+  const path = require("node:path");
+  const {
+    createRateLimiter,
+    isRateLimitDisabled,
+    _resetRateLimiterWarningsForTests,
+  } = require("../middleware/rateLimiter");
+
+  const origNodeEnv = process.env.NODE_ENV;
+  const origEnable = process.env.ENABLE_RATE_LIMIT;
+  const origProxy = process.env.TRUST_PROXY_HOPS;
+  const origStderr = process.stderr.write;
+
+  t.after(() => {
+    process.env.NODE_ENV = origNodeEnv;
+    if (origEnable === undefined) delete process.env.ENABLE_RATE_LIMIT;
+    else process.env.ENABLE_RATE_LIMIT = origEnable;
+    if (origProxy === undefined) delete process.env.TRUST_PROXY_HOPS;
+    else process.env.TRUST_PROXY_HOPS = origProxy;
+    process.stderr.write = origStderr;
+    _resetRateLimiterWarningsForTests();
+  });
+
+  process.stderr.write = () => true;
+
+  // ENABLE_RATE_LIMIT=false MUST be ignored in production
+  _resetRateLimiterWarningsForTests();
+  process.env.NODE_ENV = "production";
+  process.env.ENABLE_RATE_LIMIT = "false";
+  assert.equal(isRateLimitDisabled(), false);
+
+  const limiter = createRateLimiter({ windowMs: 60000, max: 1, maxKeys: 2 });
+  const callLimiter = (ip) => {
+    let status = 200;
+    let nextCalled = false;
+    const req = { ip };
+    const res = {
+      setHeader() {},
+      status(code) { status = code; return res; },
+      json() { return res; },
+    };
+    limiter(req, res, () => { nextCalled = true; });
+    return { status, nextCalled };
+  };
+  assert.equal(callLimiter("1.1.1.1").nextCalled, true);
+  assert.equal(callLimiter("1.1.1.1").status, 429);
+  // Bounded maxKeys eviction accepts new keys without throwing
+  assert.equal(callLimiter("2.2.2.2").nextCalled, true);
+  assert.equal(callLimiter("3.3.3.3").nextCalled, true);
+
+  // Outside production, ENABLE_RATE_LIMIT=false is allowed
+  process.env.NODE_ENV = "test";
+  assert.equal(isRateLimitDisabled(), true);
+
+  // TRUST_PROXY_HOPS parsing
+  delete process.env.TRUST_PROXY_HOPS;
+  assert.equal(app.resolveTrustProxyHops(), 1);
+  process.env.TRUST_PROXY_HOPS = "2";
+  assert.equal(app.resolveTrustProxyHops(), 2);
+  process.env.TRUST_PROXY_HOPS = "invalid";
+  assert.equal(app.resolveTrustProxyHops(), 1);
+
+  // M6: notifier.sanitizeAlertContext redacts emails, tokens, DB URLs, and truncates long messages
+  const sanitized = notifier.sanitizeAlertContext({
+    message: `DB error for user@uni.edu postgresql://u:supersecret@host/db Bearer eyJhbGciOiJIUzI1NiJ9.abcdef1234567890 ${"x".repeat(300)}`,
+    route: "/api/auth/login",
+  });
+  assert.ok(!sanitized.message.includes("user@uni.edu"));
+  assert.ok(sanitized.message.includes("[EMAIL_REDACTED]"));
+  assert.ok(!sanitized.message.includes("supersecret"));
+  assert.ok(!sanitized.message.includes("eyJhbGciOiJIUzI1NiJ9"));
+  assert.ok(sanitized.message.endsWith("...[truncated]"));
+  assert.equal(sanitized.route, "/api/auth/login");
+
+  // Source check: alert call sites must not forward raw err.message
+  for (const rel of ["routes/auth.js", "services/chatService.js", "db.js", "index.js"]) {
+    const src = fs.readFileSync(path.join(__dirname, "..", rel), "utf8");
+    const alertBlocks = src.match(/sendCriticalAlert\([\s\S]*?\}\s*\)/g) || [];
+    for (const blk of alertBlocks) {
+      assert.ok(!/err\.message|\bmessage\b\s*[,}]/.test(blk), `raw message leaked in ${rel}: ${blk.slice(0, 120)}`);
+    }
+  }
 });
 
 test("M1 CORS, M6 Request-Id/Error JSON, and M7 Security Headers", async (t) => {

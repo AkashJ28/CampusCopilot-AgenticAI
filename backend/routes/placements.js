@@ -1,23 +1,35 @@
 const express = require("express");
 const router = express.Router();
 const pool = require("../db");
-const { ensureResearchColumns } = require("../services/schemaEnsure");
+const logger = require("../utils/logger");
 
 function parsePositiveInt(raw) {
   const n = Number(raw);
   return Number.isInteger(n) && n > 0 ? n : null;
 }
 
-// Placement Eligibility Route
+function canAccessStudent(req, targetStudentId) {
+  if (req.user?.role === "Admin") return true;
+  if (
+    req.user?.role === "Student" &&
+    parsePositiveInt(req.user?.studentId) === targetStudentId
+  ) {
+    return true;
+  }
+  return false;
+}
+
+// Placement Eligibility Route (Admin or owning Student only)
 router.get("/eligibility/:studentId", async (req, res) => {
   const studentId = parsePositiveInt(req.params.studentId);
   if (!studentId) {
     return res.status(400).json({ error: "Invalid studentId." });
   }
+  if (!canAccessStudent(req, studentId)) {
+    return res.status(403).json({ error: "Forbidden." });
+  }
 
   try {
-    await ensureResearchColumns();
-
     const studentCheck = await pool.query(
       "SELECT 1 FROM Students WHERE student_id = $1 AND is_active = TRUE",
       [studentId]
@@ -50,17 +62,18 @@ router.get("/eligibility/:studentId", async (req, res) => {
       [student_cgpa]
     );
 
-    res.json({
+    return res.json({
       student_id: studentId,
       student_cgpa: student_cgpa,
       eligible_companies: recruitersRes.rows,
     });
   } catch (err) {
-    console.error(
-      `Error fetching eligibility for student ${studentId}:`,
-      err.message
-    );
-    res.status(500).send("Server error calculating eligibility");
+    logger.error("placements_eligibility_error", {
+      requestId: req.requestId,
+      studentId,
+      message: err.message,
+    });
+    return res.status(500).send("Server error calculating eligibility");
   }
 });
 

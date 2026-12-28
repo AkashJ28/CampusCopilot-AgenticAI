@@ -1,21 +1,41 @@
 const express = require("express");
 const router = express.Router();
 const pool = require("../db");
+const logger = require("../utils/logger");
 
 function parsePositiveInt(raw) {
   const n = Number(raw);
   return Number.isInteger(n) && n > 0 ? n : null;
 }
 
+function requireProfessorSelf(req, res) {
+  if (req.user?.role !== "Professor") {
+    res.status(403).json({ error: "Access denied. User is not a professor." });
+    return null;
+  }
+  const professorId = parsePositiveInt(req.user?.professorId);
+  if (!professorId) {
+    res.status(403).json({ error: "Access denied. User is not a professor." });
+    return null;
+  }
+  return professorId;
+}
+
+function canAccessProfessor(req, targetProfessorId) {
+  if (req.user?.role === "Admin") return true;
+  if (
+    req.user?.role === "Professor" &&
+    parsePositiveInt(req.user?.professorId) === targetProfessorId
+  ) {
+    return true;
+  }
+  return false;
+}
+
 // Get logged-in professor profile
 router.get("/me", async (req, res) => {
-  const professorId = req.user.professorId;
-
-  if (!professorId) {
-    return res
-      .status(403)
-      .json({ error: "Access denied. User is not a professor." });
-  }
+  const professorId = requireProfessorSelf(req, res);
+  if (!professorId) return;
 
   try {
     const result = await pool.query(
@@ -27,23 +47,29 @@ router.get("/me", async (req, res) => {
         .status(404)
         .json({ error: "Professor profile not found or inactive." });
     }
-    res.json(result.rows[0]);
+    return res.json(result.rows[0]);
   } catch (err) {
-    console.error(
-      `Error fetching profile for professor ID ${professorId}:`,
-      err.message
-    );
-    res.status(500).send("Server error fetching profile");
+    logger.error("professors_me_error", {
+      requestId: req.requestId,
+      professorId,
+      message: err.message,
+    });
+    return res.status(500).send("Server error fetching profile");
   }
 });
 
-// Get professor’s own classes (optional semester filter)
+// Get professor's own classes (optional semester filter)
 router.get("/me/classes", async (req, res) => {
-  const professorId = req.user.professorId;
-  const { semester_id } = req.query;
+  const professorId = requireProfessorSelf(req, res);
+  if (!professorId) return;
 
-  if (!professorId) {
-    return res.status(403).json({ error: "Access denied. Not a professor." });
+  const { semester_id } = req.query;
+  let parsedSemesterId = null;
+  if (semester_id !== undefined && semester_id !== "") {
+    parsedSemesterId = parsePositiveInt(semester_id);
+    if (!parsedSemesterId) {
+      return res.status(400).json({ error: "Invalid semester_id." });
+    }
   }
 
   try {
@@ -57,31 +83,37 @@ router.get("/me/classes", async (req, res) => {
     const params = [professorId];
     let paramCount = 1;
 
-    if (semester_id) {
+    if (parsedSemesterId) {
       paramCount++;
-      params.push(semester_id);
+      params.push(parsedSemesterId);
       query += ` AND cl.semester_id = $${paramCount}`;
     }
     query += ` ORDER BY s.start_date DESC, crs.course_name;`;
 
     const result = await pool.query(query, params);
-    res.json(result.rows);
+    return res.json(result.rows);
   } catch (err) {
-    console.error(
-      `Error fetching classes for professor ID ${professorId}:`,
-      err.message
-    );
-    res.status(500).send("Server error fetching classes");
+    logger.error("professors_me_classes_error", {
+      requestId: req.requestId,
+      professorId,
+      message: err.message,
+    });
+    return res.status(500).send("Server error fetching classes");
   }
 });
 
-// Get professor’s schedule (optional filters)
+// Get professor's schedule (optional filters)
 router.get("/me/schedule", async (req, res) => {
-  const professorId = req.user.professorId;
-  const { semester_id, day } = req.query;
+  const professorId = requireProfessorSelf(req, res);
+  if (!professorId) return;
 
-  if (!professorId) {
-    return res.status(403).json({ error: "Access denied. Not a professor." });
+  const { semester_id, day } = req.query;
+  let parsedSemesterId = null;
+  if (semester_id !== undefined && semester_id !== "") {
+    parsedSemesterId = parsePositiveInt(semester_id);
+    if (!parsedSemesterId) {
+      return res.status(400).json({ error: "Invalid semester_id." });
+    }
   }
 
   try {
@@ -95,9 +127,9 @@ router.get("/me/schedule", async (req, res) => {
     const params = [professorId];
     let paramCount = 1;
 
-    if (semester_id) {
+    if (parsedSemesterId) {
       paramCount++;
-      params.push(semester_id);
+      params.push(parsedSemesterId);
       query += ` AND cl.semester_id = $${paramCount}`;
     }
     if (day) {
@@ -108,22 +140,27 @@ router.get("/me/schedule", async (req, res) => {
     query += ` ORDER BY cs.start_time;`;
 
     const result = await pool.query(query, params);
-    res.json(result.rows);
+    return res.json(result.rows);
   } catch (err) {
-    console.error(
-      `Error fetching schedule for professor ID ${professorId}:`,
-      err.message
-    );
-    res.status(500).send("Server error fetching schedule");
+    logger.error("professors_me_schedule_error", {
+      requestId: req.requestId,
+      professorId,
+      message: err.message,
+    });
+    return res.status(500).send("Server error fetching schedule");
   }
 });
 
-// Get specific professor profile by ID
+// Get specific professor profile by ID (Admin or owning Professor only)
 router.get("/:id", async (req, res) => {
   const id = parsePositiveInt(req.params.id);
   if (!id) {
     return res.status(400).json({ error: "Invalid professor_id." });
   }
+  if (!canAccessProfessor(req, id)) {
+    return res.status(403).json({ error: "Forbidden." });
+  }
+
   try {
     const result = await pool.query(
       "SELECT professor_id, name, department FROM professors WHERE professor_id = $1 AND is_active = TRUE",
@@ -134,20 +171,35 @@ router.get("/:id", async (req, res) => {
         .status(404)
         .json({ error: "Professor not found or inactive." });
     }
-    res.json(result.rows[0]);
+    return res.json(result.rows[0]);
   } catch (err) {
-    console.error(`Error fetching professor with ID ${id}:`, err.message);
-    res.status(500).send("Server error");
+    logger.error("professors_profile_error", {
+      requestId: req.requestId,
+      professorId: id,
+      message: err.message,
+    });
+    return res.status(500).send("Server error");
   }
 });
 
-// Get classes of a specific professor
+// Get classes of a specific professor (Admin or owning Professor only)
 router.get("/:id/classes", async (req, res) => {
   const id = parsePositiveInt(req.params.id);
   if (!id) {
     return res.status(400).json({ error: "Invalid professor_id." });
   }
+  if (!canAccessProfessor(req, id)) {
+    return res.status(403).json({ error: "Forbidden." });
+  }
+
   const { semester_id } = req.query;
+  let parsedSemesterId = null;
+  if (semester_id !== undefined && semester_id !== "") {
+    parsedSemesterId = parsePositiveInt(semester_id);
+    if (!parsedSemesterId) {
+      return res.status(400).json({ error: "Invalid semester_id." });
+    }
+  }
 
   try {
     let query = `
@@ -160,31 +212,43 @@ router.get("/:id/classes", async (req, res) => {
     const params = [id];
     let paramCount = 1;
 
-    if (semester_id) {
+    if (parsedSemesterId) {
       paramCount++;
-      params.push(semester_id);
+      params.push(parsedSemesterId);
       query += ` AND cl.semester_id = $${paramCount}`;
     }
     query += ` ORDER BY s.start_date DESC, crs.course_name;`;
 
     const result = await pool.query(query, params);
-    res.json(result.rows);
+    return res.json(result.rows);
   } catch (err) {
-    console.error(
-      `Error fetching classes for professor ID ${id}:`,
-      err.message
-    );
-    res.status(500).send("Server error fetching classes");
+    logger.error("professors_classes_error", {
+      requestId: req.requestId,
+      professorId: id,
+      message: err.message,
+    });
+    return res.status(500).send("Server error fetching classes");
   }
 });
 
-// Get schedule of a specific professor
+// Get schedule of a specific professor (Admin or owning Professor only)
 router.get("/:id/schedule", async (req, res) => {
   const id = parsePositiveInt(req.params.id);
   if (!id) {
     return res.status(400).json({ error: "Invalid professor_id." });
   }
+  if (!canAccessProfessor(req, id)) {
+    return res.status(403).json({ error: "Forbidden." });
+  }
+
   const { semester_id, day } = req.query;
+  let parsedSemesterId = null;
+  if (semester_id !== undefined && semester_id !== "") {
+    parsedSemesterId = parsePositiveInt(semester_id);
+    if (!parsedSemesterId) {
+      return res.status(400).json({ error: "Invalid semester_id." });
+    }
+  }
 
   try {
     let query = `
@@ -197,9 +261,9 @@ router.get("/:id/schedule", async (req, res) => {
     const params = [id];
     let paramCount = 1;
 
-    if (semester_id) {
+    if (parsedSemesterId) {
       paramCount++;
-      params.push(semester_id);
+      params.push(parsedSemesterId);
       query += ` AND cl.semester_id = $${paramCount}`;
     }
     if (day) {
@@ -210,13 +274,14 @@ router.get("/:id/schedule", async (req, res) => {
     query += ` ORDER BY cs.start_time;`;
 
     const result = await pool.query(query, params);
-    res.json(result.rows);
+    return res.json(result.rows);
   } catch (err) {
-    console.error(
-      `Error fetching schedule for professor ID ${id}:`,
-      err.message
-    );
-    res.status(500).send("Server error fetching schedule");
+    logger.error("professors_schedule_error", {
+      requestId: req.requestId,
+      professorId: id,
+      message: err.message,
+    });
+    return res.status(500).send("Server error fetching schedule");
   }
 });
 

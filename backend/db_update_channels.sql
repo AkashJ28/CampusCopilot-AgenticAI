@@ -37,3 +37,20 @@ CREATE TABLE IF NOT EXISTS ChannelLinkTokens (
 CREATE INDEX IF NOT EXISTS idx_channel_link_tokens_hash
     ON ChannelLinkTokens(token_hash)
     WHERE used_at IS NULL;
+
+CREATE INDEX IF NOT EXISTS idx_channel_link_tokens_user_platform
+    ON ChannelLinkTokens(user_id, platform)
+    WHERE used_at IS NULL;
+
+CREATE INDEX IF NOT EXISTS idx_channel_link_tokens_expires_at
+    ON ChannelLinkTokens(expires_at);
+
+CREATE TABLE IF NOT EXISTS ProcessedWebhookUpdates (
+    platform    VARCHAR(32)   NOT NULL CHECK (platform IN ('telegram', 'whatsapp', 'teams')),
+    update_id   BIGINT        NOT NULL,
+    received_at TIMESTAMPTZ   NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (platform, update_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_processed_webhook_updates_received_at
+    ON ProcessedWebhookUpdates(received_at);

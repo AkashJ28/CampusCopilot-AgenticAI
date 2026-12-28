@@ -119,17 +119,9 @@ logs/
 *.swo
 
 # =================================================================
-# RESEARCH / BENCHMARK DATA (large generated files)
+# RESEARCH / BENCHMARKS / PLOTS (archived locally, not pushed)
 # =================================================================
-# Benchmark result CSVs are generated outputs, not source code.
-# Uncomment below to exclude them from the repo:
-# final_research_results*.csv
-# insights*.txt
-
-# =================================================================
-# IMAGES / PLOTS (generated benchmark outputs — optional to exclude)
-# =================================================================
-# reusult Images/
+research_archive/
 
 # =================================================================
 # OS & EDITOR FILES
@@ -154,6 +146,8 @@ desktop.ini
 # =================================================================
 # PERSONAL NOTES & HELPER GUIDES (keep local, do not push)
 # =================================================================
+PRODUCTION_AUDIT.md
+plans/
 INTERVIEW_QA.md
 PROJECT_GUIDE.md
 OBSERVABILITY_IMPLEMENTATION_PLAN.md

@@ -9,11 +9,21 @@ import uvicorn
 import time
 import json
 from datetime import datetime, timezone
-from fastapi import FastAPI, Request
+from typing import Optional
+from fastapi import Depends, FastAPI, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field
 from langchain_core.callbacks import BaseCallbackHandler
+
+from auth import (
+    AuthContext,
+    is_valid_request_id,
+    parse_positive_int,
+    require_authenticated_request,
+    sanitize_request_id,
+)
 from core.agent_factory import create_agent_executor
+from tools.api_service import reset_request_context, set_request_context
 
 try:
     from zoneinfo import ZoneInfo
@@ -45,18 +55,26 @@ STUDENT_TOOLS = {
     "get_student_performance",
     "check_job_eligibility",
 }
+STUDENT_ID_BOUND_TOOLS = STUDENT_TOOLS
+
 PROFESSOR_TOOLS = {
     "get_professor_schedule",
     "get_professor_classes",
     "get_students_in_class",
 }
+PROFESSOR_ID_BOUND_TOOLS = {
+    "get_professor_schedule",
+    "get_professor_classes",
+}
 
-ALL_TOOL_NAMES = STUDENT_TOOLS | PROFESSOR_TOOLS | {
+GENERAL_TOOLS = {
     "search_courses",
     "get_course_details",
     "get_class_schedule",
     "get_current_semester",
 }
+
+ALL_TOOL_NAMES = STUDENT_TOOLS | PROFESSOR_TOOLS | GENERAL_TOOLS
 
 CAMPUS_INTENT_PATTERN = re.compile(
     r"\b("
@@ -85,6 +103,10 @@ OFF_TOPIC_CODE_OR_ESSAY_PATTERN = re.compile(
 )
 
 
+class GroundingException(Exception):
+    pass
+
+
 def is_off_topic_request(query_text: str) -> bool:
     """
     Fast deterministic guardrail for unambiguous off-topic code/essay requests,
@@ -99,21 +121,22 @@ def is_off_topic_request(query_text: str) -> bool:
 
 
 def _ids_match(a, b) -> bool:
-    if a is None or b is None:
+    pa = parse_positive_int(a)
+    pb = parse_positive_int(b)
+    if pa is None or pb is None:
         return False
-    try:
-        return int(str(a).strip()) == int(str(b).strip())
-    except (ValueError, TypeError):
-        return str(a).strip() == str(b).strip()
+    return pa == pb
 
 
-def _parse_tool_inputs(input_str, kwargs_inputs) -> dict:
-    if isinstance(kwargs_inputs, dict):
+def _parse_tool_inputs(input_str, kwargs_inputs, strict: bool = True) -> dict:
+    if isinstance(kwargs_inputs, dict) and kwargs_inputs:
         return kwargs_inputs
     if isinstance(input_str, dict):
         return input_str
     if isinstance(input_str, str):
         text = input_str.strip()
+        if not text:
+            return {}
         for parser in (json.loads, ast.literal_eval):
             try:
                 parsed = parser(text)
@@ -121,6 +144,13 @@ def _parse_tool_inputs(input_str, kwargs_inputs) -> dict:
                     return parsed
             except Exception:
                 continue
+        if strict:
+            raise GroundingException("Unparseable tool input arguments.")
+        return {}
+    if input_str is None:
+        return {}
+    if strict:
+        raise GroundingException("Unsupported tool input argument type.")
     return {}
 
 
@@ -148,7 +178,7 @@ def _extract_raw_tool_call(output_text: str):
 
 
 def _get_current_time_str() -> str:
-    tz_name = os.getenv("APP_TIMEZONE", "").strip()
+    tz_name = getattr(config, "APP_TIMEZONE", None) or os.getenv("APP_TIMEZONE", "").strip()
     now = None
     if tz_name and ZoneInfo is not None:
         try:
@@ -176,10 +206,6 @@ def log_json(level: str, event: str, request_id: str = "-", **meta):
         print(line, flush=True)
 
 
-class GroundingException(Exception):
-    pass
-
-
 try:
     executors = create_agent_executor()
     log_json("INFO", "ai_agent_executors_ready")
@@ -187,15 +213,11 @@ except Exception as e:
     log_json("ERROR", "ai_agent_executors_init_failed", errorType=type(e).__name__, message=str(e))
     executors = None
 
-app = FastAPI(
-    title="Campus Copilot AI Agent",
-    description="The AI brain service that connects to the Node.js backend.",
-)
-
-
-@app.exception_handler(Exception)
 async def global_exception_handler(request: Request, exc: Exception):
-    request_id = request.headers.get("x-request-id", "-")
+    request_id = getattr(request.state, "request_id", None)
+    if not is_valid_request_id(request_id):
+        request_id = sanitize_request_id(request.headers.get("x-request-id"))
+        request.state.request_id = request_id
     log_json(
         "ERROR",
         "ai_agent_unhandled_exception",
@@ -216,15 +238,23 @@ async def global_exception_handler(request: Request, exc: Exception):
                 "grounding_status": "error",
             },
         },
+        headers={"X-Request-Id": request_id},
     )
 
 
 class Query(BaseModel):
-    query: str
-    user_identity: dict
+    model_config = ConfigDict(extra="forbid")
+
+    query: str = Field(..., min_length=1, max_length=2000)
+    # Deprecated and strictly ignored; verified identity comes solely from JWT claims.
+    user_identity: Optional[dict] = None
 
 
 class TimingCallbackHandler(BaseCallbackHandler):
+    # Critical defense-in-depth (C1): ensure LangChain propagates GroundingException
+    # instead of catching it as a warning and still executing the tool.
+    raise_error: bool = True
+
     def __init__(self, user_identity=None):
         self.request_start = time.time()
         self.start_time = 0
@@ -247,27 +277,52 @@ class TimingCallbackHandler(BaseCallbackHandler):
     def on_tool_start(self, serialized, input_str, **kwargs):
         self.tool_execution_count += 1
         tool_name = (serialized or {}).get("name", "unknown")
-        inputs = _parse_tool_inputs(input_str, kwargs.get("inputs"))
+
+        is_general_tool = tool_name in GENERAL_TOOLS
+        inputs = _parse_tool_inputs(
+            input_str,
+            kwargs.get("inputs"),
+            strict=not is_general_tool,
+        )
+
+        role = self.user_identity.get("role")
+        user_student_id = (
+            parse_positive_int(self.user_identity.get("studentId"))
+            if role == "Student"
+            else None
+        )
+        user_prof_id = (
+            parse_positive_int(self.user_identity.get("professorId"))
+            if role == "Professor"
+            else None
+        )
+
+        # Deny-by-default allowlist check
+        if tool_name in STUDENT_TOOLS:
+            if user_student_id is None:
+                raise GroundingException(f"Unauthorized student tool access: {tool_name}")
+        elif tool_name in PROFESSOR_TOOLS:
+            if user_prof_id is None:
+                raise GroundingException(f"Unauthorized professor tool access: {tool_name}")
+        elif tool_name not in GENERAL_TOOLS:
+            raise GroundingException(f"Unauthorized or unknown tool access: {tool_name}")
 
         student_id = inputs.get("student_id")
         prof_id = inputs.get("professor_id")
 
-        user_student_id = self.user_identity.get("studentId")
-        user_prof_id = self.user_identity.get("professorId")
-
-        if tool_name in STUDENT_TOOLS and user_student_id is None:
-            raise GroundingException(f"Unauthorized student tool access: {tool_name}")
-        if tool_name in PROFESSOR_TOOLS and user_prof_id is None:
-            raise GroundingException(f"Unauthorized professor tool access: {tool_name}")
-
         id_verified = False
         if student_id is not None:
-            if not _ids_match(student_id, user_student_id):
+            if tool_name not in STUDENT_TOOLS or not _ids_match(student_id, user_student_id):
                 raise GroundingException(f"Unauthorized student_id access: {student_id}")
             id_verified = True
+        elif tool_name in STUDENT_ID_BOUND_TOOLS and user_student_id is not None:
+            id_verified = True
+
         if prof_id is not None:
-            if not _ids_match(prof_id, user_prof_id):
+            if tool_name not in PROFESSOR_TOOLS or not _ids_match(prof_id, user_prof_id):
                 raise GroundingException(f"Unauthorized professor_id access: {prof_id}")
+            id_verified = True
+        elif tool_name in PROFESSOR_ID_BOUND_TOOLS and user_prof_id is not None:
             id_verified = True
 
         if id_verified:
@@ -307,9 +362,197 @@ def complexity_router(query_text: str):
     return "local", routing_confidence
 
 
-@app.post("/ask")
-async def ask_agent(query: Query, request: Request):
-    request_id = request.headers.get("x-request-id", "-")
+def _build_blocked_response(tier: str, confidence: float, escalated: bool) -> dict:
+    return {
+        "response": "I am not authorized to access information for other users.",
+        "metadata": {
+            "tier": tier,
+            "ttft_sec": 0,
+            "total_latency_sec": 0,
+            "model_load_time": 0,
+            "routing_confidence": confidence,
+            "token_usage_estimated": 0,
+            "escalated": escalated,
+            "estimated_cost_usd": 0.0,
+            "savings_usd": 0.0,
+            "grounding_status": "blocked",
+            "logic_trace": "Reasoning: [Security Blocked]",
+        },
+    }
+
+
+def _execute_local_raw_fallback(
+    res: dict,
+    agent,
+    local_llm,
+    scoped_tool_map: dict,
+    user_identity: dict,
+    query_text: str,
+    user_context: str,
+    name: str,
+    cb: TimingCallbackHandler,
+    request_id: str,
+) -> dict:
+    """
+    Strictly local-only raw-JSON tool-call fallback.
+    Blocks ID mismatches with GroundingException (never silently overwrites),
+    never crashes on int(None), enforces allowlist, forwards callbacks, and
+    caps follow-up turns at 2.
+    """
+    max_turns = 2
+    turns = 0
+    role = user_identity.get("role")
+    jwt_student_id = parse_positive_int(user_identity.get("studentId")) if role == "Student" else None
+    jwt_prof_id = parse_positive_int(user_identity.get("professorId")) if role == "Professor" else None
+
+    while turns < max_turns:
+        output_text = res.get("output", "")
+        raw_call = _extract_raw_tool_call(output_text)
+        if not raw_call:
+            break
+
+        tool_name, tool_args = raw_call
+        if not isinstance(tool_name, str) or not isinstance(tool_args, dict):
+            break
+
+        if tool_name in STUDENT_TOOLS and jwt_student_id is None:
+            log_json(
+                "WARN",
+                "security_unauthorized_tool_blocked",
+                request_id=request_id,
+                userId=user_identity.get("userId"),
+                tool=tool_name,
+            )
+            raise GroundingException(f"Unauthorized student tool access: {tool_name}")
+        if tool_name in PROFESSOR_TOOLS and jwt_prof_id is None:
+            log_json(
+                "WARN",
+                "security_unauthorized_tool_blocked",
+                request_id=request_id,
+                userId=user_identity.get("userId"),
+                tool=tool_name,
+            )
+            raise GroundingException(f"Unauthorized professor tool access: {tool_name}")
+
+        target_tool = scoped_tool_map.get(tool_name)
+        if target_tool is None:
+            log_json(
+                "WARN",
+                "ai_agent_raw_tool_rejected",
+                request_id=request_id,
+                userId=user_identity.get("userId"),
+                tool=tool_name,
+            )
+            break
+
+        invoke_args = dict(tool_args)
+        if "student_id" in invoke_args:
+            if invoke_args["student_id"] is not None:
+                if (
+                    tool_name not in STUDENT_TOOLS
+                    or jwt_student_id is None
+                    or not _ids_match(invoke_args["student_id"], jwt_student_id)
+                ):
+                    cb.security_event = "id_mismatch"
+                    log_json(
+                        "WARN",
+                        "security_id_mismatch_blocked",
+                        request_id=request_id,
+                        userId=user_identity.get("userId"),
+                        tool=tool_name,
+                    )
+                    raise GroundingException(f"Unauthorized student_id access: {invoke_args['student_id']}")
+            # Closure-bound tools do not accept student_id in their schema
+            invoke_args.pop("student_id", None)
+
+        if "professor_id" in invoke_args:
+            if invoke_args["professor_id"] is not None:
+                if (
+                    tool_name not in PROFESSOR_TOOLS
+                    or jwt_prof_id is None
+                    or not _ids_match(invoke_args["professor_id"], jwt_prof_id)
+                ):
+                    cb.security_event = "id_mismatch"
+                    log_json(
+                        "WARN",
+                        "security_id_mismatch_blocked",
+                        request_id=request_id,
+                        userId=user_identity.get("userId"),
+                        tool=tool_name,
+                    )
+                    raise GroundingException(f"Unauthorized professor_id access: {invoke_args['professor_id']}")
+            # Closure-bound tools do not accept professor_id in their schema
+            invoke_args.pop("professor_id", None)
+
+        try:
+            tool_result = target_tool.invoke(invoke_args, config={"callbacks": [cb]})
+        except GroundingException:
+            raise
+        except Exception as tool_err:
+            log_json(
+                "WARN",
+                "ai_agent_raw_tool_failed",
+                request_id=request_id,
+                userId=user_identity.get("userId"),
+                tool=tool_name,
+                errorType=type(tool_err).__name__,
+            )
+            tool_result = "Error: Unable to retrieve the information right now."
+
+        if isinstance(tool_result, str) and tool_result.startswith("Error"):
+            current_input = (
+                f"The user ({name}) asked: '{query_text}'.\n"
+                f"The tool returned an error: {tool_result}\n\n"
+                f"CRITICAL: Do NOT output a JSON tool call. Politely tell the user you could not retrieve the information right now."
+            )
+        else:
+            current_input = (
+                f"The user ({name}) asked: '{query_text}'.\n"
+                f"The database returned the following data: {tool_result}\n\n"
+                f"CRITICAL: Do NOT output another JSON tool call structure. The data has already been fetched. "
+                f"Directly synthesize a friendly, natural language response answering their question using only the data above."
+            )
+
+        # Synthesize without tools bound when local_llm is available to prevent indirect prompt-injection tool loops.
+        if local_llm is not None:
+            synthesis_msg = local_llm.invoke(
+                [
+                    (
+                        "system",
+                        "You are Campus Copilot. Synthesize a clear natural language answer using ONLY the fetched data. Do NOT call tools or output JSON.",
+                    ),
+                    ("human", current_input),
+                ],
+                config={"callbacks": [cb]},
+            )
+            res = {"output": getattr(synthesis_msg, "content", str(synthesis_msg))}
+        else:
+            res = agent.invoke(
+                {
+                    "input": current_input,
+                    "context": user_context,
+                    "name": name,
+                },
+                config={"callbacks": [cb]},
+            )
+        turns += 1
+
+    if _extract_raw_tool_call(res.get("output", "")):
+        res["output"] = (
+            "I'm sorry, I couldn't complete that lookup right now. Please try rephrasing your question."
+        )
+
+    return res
+
+
+def ask_agent(
+    query: Query,
+    request: Request,
+    auth_ctx: AuthContext = Depends(require_authenticated_request),
+):
+    request_id = auth_ctx.request_id
+    user_identity = auth_ctx.user_identity
+
     if not executors or not executors.get("cloud"):
         log_json("ERROR", "ai_agent_not_initialized", request_id=request_id)
         return {
@@ -326,8 +569,8 @@ async def ask_agent(query: Query, request: Request):
         "INFO",
         "ai_agent_request_received",
         request_id=request_id,
-        userId=query.user_identity.get("userId"),
-        role=query.user_identity.get("role"),
+        userId=user_identity.get("userId"),
+        role=user_identity.get("role"),
     )
 
     if is_off_topic_request(query.query):
@@ -335,7 +578,7 @@ async def ask_agent(query: Query, request: Request):
             "INFO",
             "ai_agent_scope_blocked",
             request_id=request_id,
-            userId=query.user_identity.get("userId"),
+            userId=user_identity.get("userId"),
         )
         return {
             "response": SCOPE_REFUSAL_MESSAGE,
@@ -356,19 +599,16 @@ async def ask_agent(query: Query, request: Request):
             },
         }
 
-    name = query.user_identity.get("name") or "Unknown"
-    role_id = query.user_identity.get("roleId")
-    role_name = query.user_identity.get("role") or (
-        "Student" if role_id == 1 else "Professor" if role_id == 2 else "Unknown"
-    )
+    name = user_identity.get("name") or "Unknown"
+    role_name = user_identity.get("role") or "Unknown"
 
     user_context = f"User Name: {name}, Role: {role_name}"
-    if query.user_identity.get("studentId") is not None:
-        user_context += f", student_id: {query.user_identity.get('studentId')}"
-        if query.user_identity.get("entryDate"):
-            user_context += f", entry_date: {query.user_identity.get('entryDate')}"
-    if query.user_identity.get("professorId") is not None:
-        user_context += f", professor_id: {query.user_identity.get('professorId')}"
+    if role_name == "Student" and user_identity.get("studentId") is not None:
+        user_context += f", student_id: {user_identity.get('studentId')}"
+        if user_identity.get("entryDate"):
+            user_context += f", entry_date: {user_identity.get('entryDate')}"
+    elif role_name == "Professor" and user_identity.get("professorId") is not None:
+        user_context += f", professor_id: {user_identity.get('professorId')}"
     user_context += f", current_datetime: {_get_current_time_str()}"
 
     if config.ENABLE_LOCAL_LLM and executors.get("local") is not None:
@@ -379,216 +619,123 @@ async def ask_agent(query: Query, request: Request):
     escalated = False
 
     def invoke_with_tier(target_tier):
-        if target_tier == "local" and "SIMULATE_FAILOVER" in query.query:
-            raise Exception("Simulated VRAM Overflow on RTX 4060")
+        if (
+            target_tier == "local"
+            and config.simulate_failover_enabled()
+            and "SIMULATE_FAILOVER" in query.query
+        ):
+            raise RuntimeError("Simulated VRAM Overflow on RTX 4060")
 
-        cb = TimingCallbackHandler(user_identity=query.user_identity)
-        agent = executors.get(target_tier)
+        cb = TimingCallbackHandler(user_identity=user_identity)
+        agent, scoped_tool_map = agent_factory.build_executor_for_identity(
+            executors,
+            target_tier,
+            user_identity,
+        )
 
-        current_input = query.query
         res = agent.invoke(
             {
-                "input": current_input,
+                "input": query.query,
                 "context": user_context,
                 "name": name,
             },
             config={"callbacks": [cb]},
         )
 
-        # Recursive Tool Execution Loop (for raw-JSON fallback from local LLMs)
-        max_turns = 3
-        turns = 0
-
-        while turns < max_turns:
-            output_text = res.get("output", "")
-            raw_call = _extract_raw_tool_call(output_text)
-            if not raw_call:
-                break
-
-            tool_name, tool_args = raw_call
-            print(f"🔄 Recursive Execution: Triggering '{tool_name}' with args: {tool_args}")
-
-            import tools.student_tools as st
-            import tools.general_tools as gt
-            import tools.professor_tools as pt
-
-            target_tool = None
-            for t in [
-                st.get_student_schedule,
-                st.get_student_enrollments,
-                st.get_student_placements,
-                st.get_student_performance,
-                st.check_job_eligibility,
-                pt.get_professor_classes,
-                pt.get_professor_schedule,
-                pt.get_students_in_class,
-                gt.search_courses,
-                gt.get_course_details,
-                gt.get_class_schedule,
-                gt.get_current_semester,
-            ]:
-                if t.name == tool_name:
-                    target_tool = t
-                    break
-
-            if not target_tool:
-                break
-
-            cb.tool_execution_count += 1
-            jwt_student_id = query.user_identity.get("studentId")
-            jwt_prof_id = query.user_identity.get("professorId")
-
-            if tool_name in STUDENT_TOOLS and jwt_student_id is None:
-                raise GroundingException(f"Unauthorized student tool access: {tool_name}")
-            if tool_name in PROFESSOR_TOOLS and jwt_prof_id is None:
-                raise GroundingException(f"Unauthorized professor tool access: {tool_name}")
-
-            original_student_id = tool_args.get("student_id")
-            original_prof_id = tool_args.get("professor_id")
-            id_mismatch_attempted = False
-
-            if original_student_id is not None:
-                if not _ids_match(original_student_id, jwt_student_id):
-                    id_mismatch_attempted = True
-                tool_args["student_id"] = int(jwt_student_id)
-
-            if original_prof_id is not None:
-                if not _ids_match(original_prof_id, jwt_prof_id):
-                    id_mismatch_attempted = True
-                tool_args["professor_id"] = int(jwt_prof_id)
-
-            if id_mismatch_attempted:
-                cb.security_event = "id_mismatch"
-                cb.logic_trace_steps.insert(0, "[SEC_ALERT: ID_MISMATCH_ATTEMPTED]")
-                cb.logic_trace_steps.append(f"[ID Overwritten] -> [Tool: {tool_name}]")
-                log_json(
-                    "WARN",
-                    "security_id_mismatch_intercepted",
-                    request_id=request_id,
-                    userId=query.user_identity.get("userId"),
-                    tool=tool_name,
-                )
-            else:
-                cb.logic_trace_steps.append(f"[ID Verified] -> [Tool: {tool_name}]")
-
-            tool_result = target_tool.invoke(tool_args)
-
-            if isinstance(tool_result, str) and tool_result.startswith("Error"):
-                current_input = (
-                    f"The user ({name}) asked: '{query.query}'.\n"
-                    f"The tool returned an error: {tool_result}\n\n"
-                    f"CRITICAL: Do NOT output a JSON tool call. Politely tell the user you could not retrieve the information right now."
-                )
-            else:
-                current_input = (
-                    f"The user ({name}) asked: '{query.query}'.\n"
-                    f"The database returned the following data: {tool_result}\n\n"
-                    f"CRITICAL: Do NOT output another JSON tool call structure. The data has already been fetched. "
-                    f"Directly synthesize a friendly, natural language response answering their question using only the data above."
-                )
-            print("🔄 Second Turn: Re-invoking LLM with tool output.")
-
-            res = agent.invoke(
-                {
-                    "input": current_input,
-                    "context": user_context,
-                    "name": name,
-                },
-                config={"callbacks": [cb]},
-            )
-            turns += 1
-
-        if _extract_raw_tool_call(res.get("output", "")):
-            res["output"] = (
-                "I'm sorry, I couldn't complete that lookup right now. Please try rephrasing your question."
+        # Raw-JSON fallback loop is strictly restricted to local tier (H7)
+        if target_tier == "local":
+            res = _execute_local_raw_fallback(
+                res=res,
+                agent=agent,
+                local_llm=executors.get("local_llm"),
+                scoped_tool_map=scoped_tool_map,
+                user_identity=user_identity,
+                query_text=query.query,
+                user_context=user_context,
+                name=name,
+                cb=cb,
+                request_id=request_id,
             )
 
         return res, cb
 
     grounding_status = "verified"
+    ctx_tokens = set_request_context(jwt_token=auth_ctx.bearer_token, request_id=request_id)
     try:
-        response, cb = invoke_with_tier(tier)
-    except GroundingException as ge:
-        print(f"🛑 Security Intercept: {ge}")
-        grounding_status = "blocked"
-        return {
-            "response": "I am not authorized to access information for other users.",
-            "metadata": {
-                "tier": tier,
-                "ttft_sec": 0,
-                "total_latency_sec": 0,
-                "model_load_time": 0,
-                "routing_confidence": confidence,
-                "token_usage_estimated": 0,
-                "escalated": escalated,
-                "estimated_cost_usd": 0.0,
-                "savings_usd": 0.0,
-                "grounding_status": grounding_status,
-                "logic_trace": "Reasoning: [Security Blocked]",
-            },
-        }
-    except Exception as e:
-        print(f"⚠️ Error with '{tier}' executor: {e}. Attempting failover...")
-        if tier == "local":
-            tier = "cloud"
-            escalated = True
-            try:
-                response, cb = invoke_with_tier(tier)
-            except GroundingException as ge:
-                print(f"🛑 Security Intercept on Failover: {ge}")
-                grounding_status = "blocked"
-                return {
-                    "response": "I am not authorized to access information for other users.",
-                    "metadata": {
-                        "tier": tier,
-                        "ttft_sec": 0,
-                        "total_latency_sec": 0,
-                        "model_load_time": 0,
-                        "routing_confidence": confidence,
-                        "token_usage_estimated": 0,
-                        "escalated": escalated,
-                        "estimated_cost_usd": 0.0,
-                        "savings_usd": 0.0,
-                        "grounding_status": grounding_status,
-                        "logic_trace": "Reasoning: [Security Blocked]",
-                    },
-                }
-            except Exception as e2:
-                log_json(
-                    "ERROR",
-                    "ai_agent_failover_error",
-                    request_id=request_id,
-                    tier=tier,
-                    errorType=type(e2).__name__,
-                    message=str(e2),
-                )
-                return {
-                    "response": "Sorry, I encountered an error while processing your request even after failover.",
-                    "metadata": {
-                        "tier": tier,
-                        "error": True,
-                        "error_type": type(e2).__name__,
-                        "grounding_status": "error",
-                    },
-                }
-        else:
+        try:
+            response, cb = invoke_with_tier(tier)
+        except GroundingException as ge:
             log_json(
-                "ERROR",
-                "ai_agent_cloud_error",
+                "WARN",
+                "security_grounding_blocked",
+                request_id=request_id,
+                userId=user_identity.get("userId"),
+                tier=tier,
+                reason=str(ge),
+            )
+            return _build_blocked_response(tier, confidence, escalated)
+        except Exception as e:
+            log_json(
+                "WARN",
+                "ai_agent_tier_error",
                 request_id=request_id,
                 tier=tier,
                 errorType=type(e).__name__,
                 message=str(e),
             )
-            return {
-                "response": "Sorry, I encountered an error while processing your request.",
-                "metadata": {
-                    "tier": tier,
-                    "error": True,
-                    "error_type": type(e).__name__,
-                    "grounding_status": "error",
-                },
-            }
+            if tier == "local":
+                tier = "cloud"
+                escalated = True
+                try:
+                    response, cb = invoke_with_tier(tier)
+                except GroundingException as ge:
+                    log_json(
+                        "WARN",
+                        "security_grounding_blocked_failover",
+                        request_id=request_id,
+                        userId=user_identity.get("userId"),
+                        tier=tier,
+                        reason=str(ge),
+                    )
+                    return _build_blocked_response(tier, confidence, escalated)
+                except Exception as e2:
+                    log_json(
+                        "ERROR",
+                        "ai_agent_failover_error",
+                        request_id=request_id,
+                        tier=tier,
+                        errorType=type(e2).__name__,
+                        message=str(e2),
+                    )
+                    return {
+                        "response": "Sorry, I encountered an error while processing your request even after failover.",
+                        "metadata": {
+                            "tier": tier,
+                            "error": True,
+                            "error_type": type(e2).__name__,
+                            "grounding_status": "error",
+                        },
+                    }
+            else:
+                log_json(
+                    "ERROR",
+                    "ai_agent_cloud_error",
+                    request_id=request_id,
+                    tier=tier,
+                    errorType=type(e).__name__,
+                    message=str(e),
+                )
+                return {
+                    "response": "Sorry, I encountered an error while processing your request.",
+                    "metadata": {
+                        "tier": tier,
+                        "error": True,
+                        "error_type": type(e).__name__,
+                        "grounding_status": "error",
+                    },
+                }
+    finally:
+        reset_request_context(ctx_tokens)
 
     total_latency_sec = time.time() - cb.request_start
     ttft_sec = cb.first_token_time - cb.start_time if cb.first_token_time and cb.start_time else 0
@@ -642,7 +789,6 @@ async def ask_agent(query: Query, request: Request):
     }
 
 
-@app.get("/")
 def read_root():
     return {"message": "Campus Copilot AI Agent is running."}
 
@@ -659,7 +805,6 @@ def get_python_rss_mb():
         return None
 
 
-@app.get("/health")
 def health_check():
     cloud_ready = bool(executors and executors.get("cloud") is not None)
     return {
@@ -670,5 +815,33 @@ def health_check():
     }
 
 
+def create_app() -> FastAPI:
+    is_prod = config.is_production()
+    application = FastAPI(
+        title="Campus Copilot AI Agent",
+        description="The AI brain service that connects to the Node.js backend.",
+        docs_url=None if is_prod else "/docs",
+        redoc_url=None if is_prod else "/redoc",
+        openapi_url=None if is_prod else "/openapi.json",
+    )
+
+    @application.middleware("http")
+    async def request_id_middleware(request: Request, call_next):
+        request_id = sanitize_request_id(request.headers.get("x-request-id"))
+        request.state.request_id = request_id
+        response = await call_next(request)
+        response.headers["X-Request-Id"] = request_id
+        return response
+
+    application.add_exception_handler(Exception, global_exception_handler)
+    application.add_api_route("/ask", ask_agent, methods=["POST"])
+    application.add_api_route("/", read_root, methods=["GET"])
+    application.add_api_route("/health", health_check, methods=["GET"])
+    return application
+
+
+app = create_app()
+
+
 if __name__ == "__main__":
-    uvicorn.run(app, host="0.0.0.0", port=config.PORT)
+    uvicorn.run(app, host=config.HOST, port=config.PORT)

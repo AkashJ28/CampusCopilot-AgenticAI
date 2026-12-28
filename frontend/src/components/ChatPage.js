@@ -25,8 +25,25 @@ import {
 } from "lucide-react";
 import ChangePasswordModal from "./ChangePasswordModal";
 import ThemeToggle from "./ThemeToggle";
+import {
+  isTokenValid,
+  clearStoredAuth,
+  saveDraftPrompt,
+  consumeDraftPrompt,
+} from "../utils/auth";
+import { generateRequestId, formatErrorWithRef } from "../utils/http";
 
 const API_URL = process.env.REACT_APP_API_URL || "http://localhost:3001";
+
+function isValidTelegramDeepLink(url) {
+  if (typeof url !== "string") return false;
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === "https:" && parsed.hostname === "t.me";
+  } catch {
+    return false;
+  }
+}
 
 const STUDENT_PROMPTS = [
   {
@@ -149,10 +166,18 @@ const ChatPage = () => {
   const [copiedIdx, setCopiedIdx] = useState(null);
   const [telegramChannel, setTelegramChannel] = useState(null);
   const [isLinkingTelegram, setIsLinkingTelegram] = useState(false);
+  const [telegramError, setTelegramError] = useState("");
+  const [telegramFallbackLink, setTelegramFallbackLink] = useState(null);
 
   const navigate = useNavigate();
   const messagesEndRef = useRef(null);
   const textareaRef = useRef(null);
+  const isSendingRef = useRef(false);
+  const chatAbortRef = useRef(null);
+  const requestGenRef = useRef(0);
+  const linkAbortRef = useRef(null);
+  const channelsAbortRef = useRef(null);
+  const copyTimerRef = useRef(null);
 
   const [user] = useState(() => {
     try {
@@ -167,9 +192,36 @@ const ChatPage = () => {
   const quickPrompts = isStudent ? STUDENT_PROMPTS : PROFESSOR_PROMPTS;
 
   useEffect(() => {
+    return () => {
+      requestGenRef.current += 1;
+      chatAbortRef.current?.abort();
+      linkAbortRef.current?.abort();
+      channelsAbortRef.current?.abort();
+      if (copyTimerRef.current) {
+        clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
     const token = localStorage.getItem("token");
-    if (!token || !user) {
-      navigate("/login");
+    if (!isTokenValid(token) || !user) {
+      clearStoredAuth();
+      navigate("/login", { replace: true });
+      return;
+    }
+    const draft = consumeDraftPrompt();
+    if (draft) {
+      setInput(draft);
+      requestAnimationFrame(() => {
+        if (textareaRef.current) {
+          textareaRef.current.style.height = "auto";
+          textareaRef.current.style.height = `${Math.min(
+            textareaRef.current.scrollHeight,
+            140
+          )}px`;
+        }
+      });
     }
   }, [navigate, user]);
 
@@ -179,21 +231,42 @@ const ChatPage = () => {
 
   useEffect(() => {
     const token = localStorage.getItem("token");
-    if (!token || !user) return;
+    if (!isTokenValid(token) || !user) return;
+    channelsAbortRef.current?.abort();
+    const controller = new AbortController();
+    channelsAbortRef.current = controller;
+    const requestId = generateRequestId();
+
     axios
       .get(`${API_URL}/api/channels/linked`, {
-        headers: { Authorization: `Bearer ${token}` },
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "X-Request-Id": requestId,
+        },
+        timeout: 15000,
+        signal: controller.signal,
       })
       .then((res) => {
+        if (controller.signal.aborted) return;
         const channels = res.data?.channels || [];
         const tg = channels.find(
           (c) => c.platform === "telegram" && c.is_active !== false
         );
         setTelegramChannel(tg || null);
       })
-      .catch(() => {
+      .catch((err) => {
+        if (axios.isCancel(err) || err?.code === "ERR_CANCELED") return;
         // Non-fatal if channels route is unavailable
+      })
+      .finally(() => {
+        if (channelsAbortRef.current === controller) {
+          channelsAbortRef.current = null;
+        }
       });
+
+    return () => {
+      controller.abort();
+    };
   }, [user]);
 
   useEffect(() => {
@@ -212,10 +285,36 @@ const ChatPage = () => {
     return () => clearInterval(interval);
   }, [isLoading]);
 
+  const handleNewChat = useCallback(() => {
+    requestGenRef.current += 1;
+    if (chatAbortRef.current) {
+      chatAbortRef.current.abort();
+      chatAbortRef.current = null;
+    }
+    isSendingRef.current = false;
+    setIsLoading(false);
+    setMessages([]);
+    setSidebarOpen(false);
+  }, []);
+
   const sendMessage = useCallback(
     async (textToSend) => {
       const trimmed = String(textToSend || "").trim();
-      if (!trimmed || isLoading) return;
+      if (!trimmed || isSendingRef.current) return;
+
+      const token = localStorage.getItem("token");
+      if (!isTokenValid(token)) {
+        saveDraftPrompt(trimmed);
+        clearStoredAuth();
+        navigate("/login", { replace: true, state: { sessionExpired: true } });
+        return;
+      }
+
+      isSendingRef.current = true;
+      const gen = ++requestGenRef.current;
+      chatAbortRef.current?.abort();
+      const controller = new AbortController();
+      chatAbortRef.current = controller;
 
       const userMessage = {
         from: "user",
@@ -230,76 +329,200 @@ const ChatPage = () => {
       }
       setIsLoading(true);
 
+      const requestId = generateRequestId();
+
       try {
-        const token = localStorage.getItem("token");
         const response = await axios.post(
           `${API_URL}/api/chat`,
           { message: trimmed },
-          { headers: { Authorization: `Bearer ${token}` } }
+          {
+            headers: {
+              Authorization: `Bearer ${token}`,
+              "X-Request-Id": requestId,
+            },
+            timeout: 65000,
+            signal: controller.signal,
+          }
         );
+
+        if (gen !== requestGenRef.current || controller.signal.aborted) return;
 
         setMessages((prev) => [
           ...prev,
           {
             from: "copilot",
-            text: response.data.reply || "",
-            metadata: response.data.metadata || null,
+            text: response.data?.reply || "",
+            metadata: response.data?.metadata || null,
             ts: new Date().toISOString(),
           },
         ]);
       } catch (error) {
+        if (
+          axios.isCancel(error) ||
+          error?.code === "ERR_CANCELED" ||
+          gen !== requestGenRef.current ||
+          controller.signal.aborted
+        ) {
+          return;
+        }
         const status = error.response?.status;
         if (status === 401) {
-          localStorage.removeItem("token");
-          localStorage.removeItem("user");
-          navigate("/login");
+          saveDraftPrompt(trimmed);
+          clearStoredAuth();
+          navigate("/login", {
+            replace: true,
+            state: { sessionExpired: true },
+          });
           return;
         }
         let errText =
           error.response?.data?.error ||
+          error.response?.data?.msg ||
           "Could not reach Campus Copilot right now. Please try again.";
-        if (status === 429) {
+        if (
+          error?.code === "ECONNABORTED" ||
+          error?.code === "ETIMEDOUT" ||
+          /timeout/i.test(error?.message || "")
+        ) {
+          errText =
+            "The request timed out. Campus Copilot took too long to respond—please try again.";
+        } else if (status === 429) {
           errText =
             error.response?.data?.error ||
+            error.response?.data?.msg ||
             "Rate limit or daily AI cap reached. Please wait before sending more messages.";
+        } else if (status === 502) {
+          errText =
+            error.response?.data?.error ||
+            "Bad gateway: the AI service returned an invalid response. Please try again.";
         } else if (status === 503) {
           errText =
             "The AI service is temporarily busy or recovering. Please try again in a few seconds.";
+        } else if (status === 504) {
+          errText =
+            "Gateway timeout: the AI service did not respond in time. Please try again.";
         }
 
         setMessages((prev) => [
           ...prev,
           {
             from: "copilot",
-            text: errText,
+            text: formatErrorWithRef(errText, error, requestId),
             isError: true,
             ts: new Date().toISOString(),
           },
         ]);
       } finally {
-        setIsLoading(false);
+        if (gen === requestGenRef.current) {
+          chatAbortRef.current = null;
+          isSendingRef.current = false;
+          setIsLoading(false);
+        }
       }
     },
-    [isLoading, navigate]
+    [navigate]
   );
 
   const handleConnectTelegram = async () => {
     if (isLinkingTelegram) return;
+    const token = localStorage.getItem("token");
+    if (!isTokenValid(token)) {
+      clearStoredAuth();
+      navigate("/login", { replace: true, state: { sessionExpired: true } });
+      return;
+    }
+
     setIsLinkingTelegram(true);
+    setTelegramError("");
+    setTelegramFallbackLink(null);
+    linkAbortRef.current?.abort();
+    const controller = new AbortController();
+    linkAbortRef.current = controller;
+    const requestId = generateRequestId();
+
     try {
-      const token = localStorage.getItem("token");
       const res = await axios.post(
         `${API_URL}/api/channels/link-token`,
         { platform: "telegram" },
-        { headers: { Authorization: `Bearer ${token}` } }
+        {
+          headers: {
+            Authorization: `Bearer ${token}`,
+            "X-Request-Id": requestId,
+          },
+          timeout: 15000,
+          signal: controller.signal,
+        }
       );
-      if (res.data?.deepLink) {
-        window.open(res.data.deepLink, "_blank", "noopener,noreferrer");
+      if (controller.signal.aborted) return;
+
+      const deepLink = res.data?.deepLink;
+      if (!isValidTelegramDeepLink(deepLink)) {
+        setTelegramError(
+          formatErrorWithRef(
+            "Telegram linking is currently unavailable. Please try again later.",
+            { response: res },
+            requestId
+          )
+        );
+        return;
       }
-    } catch {
-      // Ignore transient errors
+
+      const win = window.open(deepLink, "_blank", "noopener,noreferrer");
+      if (!win) {
+        setTelegramFallbackLink(deepLink);
+      }
+    } catch (err) {
+      if (
+        axios.isCancel(err) ||
+        err?.code === "ERR_CANCELED" ||
+        controller.signal.aborted
+      ) {
+        return;
+      }
+      const status = err.response?.status;
+      if (status === 401) {
+        clearStoredAuth();
+        navigate("/login", { replace: true, state: { sessionExpired: true } });
+        return;
+      }
+      if (
+        err?.code === "ECONNABORTED" ||
+        err?.code === "ETIMEDOUT" ||
+        /timeout/i.test(err?.message || "")
+      ) {
+        setTelegramError(
+          formatErrorWithRef(
+            "Request timed out while generating your Telegram link. Please try again.",
+            err,
+            requestId
+          )
+        );
+      } else if (status === 502 || status === 504) {
+        setTelegramError(
+          formatErrorWithRef(
+            "Telegram service is temporarily unreachable. Please try again.",
+            err,
+            requestId
+          )
+        );
+      } else {
+        setTelegramError(
+          formatErrorWithRef(
+            err.response?.data?.error ||
+              err.response?.data?.msg ||
+              "Could not generate a Telegram link. Please try again.",
+            err,
+            requestId
+          )
+        );
+      }
     } finally {
-      setIsLinkingTelegram(false);
+      if (linkAbortRef.current === controller) {
+        linkAbortRef.current = null;
+        if (!controller.signal.aborted) {
+          setIsLinkingTelegram(false);
+        }
+      }
     }
   };
 
@@ -307,16 +530,23 @@ const ChatPage = () => {
     try {
       await navigator.clipboard?.writeText(text);
       setCopiedIdx(idx);
-      setTimeout(() => setCopiedIdx(null), 1600);
+      if (copyTimerRef.current) {
+        clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = setTimeout(() => setCopiedIdx(null), 1600);
     } catch {
       // Ignore clipboard permission errors
     }
   };
 
   const handleLogout = () => {
-    localStorage.removeItem("token");
-    localStorage.removeItem("user");
-    navigate("/login");
+    requestGenRef.current += 1;
+    chatAbortRef.current?.abort();
+    linkAbortRef.current?.abort();
+    channelsAbortRef.current?.abort();
+    isSendingRef.current = false;
+    clearStoredAuth();
+    navigate("/login", { replace: true });
   };
 
   const handleTextareaChange = (e) => {
@@ -443,10 +673,7 @@ const ChatPage = () => {
 
         <button
           type="button"
-          onClick={() => {
-            setMessages([]);
-            setSidebarOpen(false);
-          }}
+          onClick={handleNewChat}
           className={`w-full flex items-center justify-center gap-2 py-2.5 px-3 rounded-xl text-xs font-semibold text-white transition-colors shadow-sm ${
             isStudent
               ? "bg-indigo-600 hover:bg-indigo-500"
@@ -519,7 +746,7 @@ const ChatPage = () => {
             type="button"
             onClick={handleConnectTelegram}
             disabled={isLinkingTelegram}
-            className="w-full inline-flex items-center justify-center gap-1.5 py-2 px-3 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 transition-colors"
+            className="w-full inline-flex items-center justify-center gap-1.5 py-2 px-3 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 transition-colors disabled:opacity-60"
           >
             <span>
               {isLinkingTelegram
@@ -530,6 +757,21 @@ const ChatPage = () => {
             </span>
             <ExternalLink className="w-3 h-3" />
           </button>
+          {telegramError && (
+            <p className="text-[11px] text-red-600 dark:text-red-400 leading-snug">
+              {telegramError}
+            </p>
+          )}
+          {telegramFallbackLink && (
+            <a
+              href={telegramFallbackLink}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="block text-center text-[11px] font-medium text-sky-600 dark:text-sky-400 hover:underline leading-snug"
+            >
+              Popup blocked — open Telegram link
+            </a>
+          )}
         </div>
       </div>
 
@@ -642,7 +884,7 @@ const ChatPage = () => {
             {messages.length > 0 && (
               <button
                 type="button"
-                onClick={() => setMessages([])}
+                onClick={handleNewChat}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-800 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-900 transition-colors"
               >
                 <Plus className="w-3.5 h-3.5" />
@@ -682,11 +924,12 @@ const ChatPage = () => {
                     return (
                       <motion.button
                         key={item.id}
-                        whileHover={{ y: -2 }}
-                        whileTap={{ scale: 0.99 }}
+                        whileHover={isLoading ? undefined : { y: -2 }}
+                        whileTap={isLoading ? undefined : { scale: 0.99 }}
                         type="button"
+                        disabled={isLoading}
                         onClick={() => sendMessage(item.prompt)}
-                        className="p-4 rounded-2xl text-left border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/50 hover:border-indigo-300 dark:hover:border-slate-700 shadow-sm hover:shadow transition-all group"
+                        className="p-4 rounded-2xl text-left border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/50 hover:border-indigo-300 dark:hover:border-slate-700 shadow-sm hover:shadow transition-all group disabled:opacity-50 disabled:cursor-not-allowed"
                       >
                         <div className="flex items-start gap-3">
                           <div

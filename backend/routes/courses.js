@@ -1,6 +1,23 @@
 const express = require("express");
 const router = express.Router();
 const pool = require("../db");
+const logger = require("../utils/logger");
+
+const ALLOWED_ROLES = new Set(["Student", "Professor", "Admin"]);
+
+function parsePositiveInt(raw) {
+  const n = Number(raw);
+  return Number.isInteger(n) && n > 0 ? n : null;
+}
+
+function requireAnyRole(req, res, next) {
+  if (!ALLOWED_ROLES.has(req.user?.role)) {
+    return res.status(403).json({ error: "Forbidden." });
+  }
+  return next();
+}
+
+router.use(requireAnyRole);
 
 // Get all active courses (optional filter by department)
 router.get("/", async (req, res) => {
@@ -13,18 +30,21 @@ router.get("/", async (req, res) => {
     `;
     const params = [];
 
-    if (department) {
-      params.push(department);
+    if (typeof department === "string" && department.trim().length > 0) {
+      params.push(department.trim());
       query += ` AND c.department = $1`;
     }
 
     query += ` ORDER BY c.department, c.course_name;`;
 
     const result = await pool.query(query, params);
-    res.json(result.rows);
+    return res.json(result.rows);
   } catch (err) {
-    console.error("Error fetching all courses:", err.message);
-    res.status(500).send("Server error fetching courses");
+    logger.error("courses_list_error", {
+      requestId: req.requestId,
+      message: err.message,
+    });
+    return res.status(500).send("Server error fetching courses");
   }
 });
 
@@ -32,10 +52,10 @@ router.get("/", async (req, res) => {
 router.get("/search", async (req, res) => {
   const { q } = req.query;
 
-  if (!q) {
+  if (typeof q !== "string" || q.trim().length === 0 || q.trim().length > 100) {
     return res
       .status(400)
-      .json({ error: "Search query parameter 'q' is required." });
+      .json({ error: "Search query parameter 'q' is required (1-100 chars)." });
   }
 
   try {
@@ -45,19 +65,25 @@ router.get("/search", async (req, res) => {
       WHERE c.course_name ILIKE $1 AND c.is_active = TRUE
       ORDER BY c.course_name;
     `;
-    const result = await pool.query(query, [`%${q}%`]);
-    res.json(result.rows);
+    const result = await pool.query(query, [`%${q.trim()}%`]);
+    return res.json(result.rows);
   } catch (err) {
-    console.error(`Error searching courses with query "${q}":`, err.message);
-    res.status(500).send("Server error searching courses");
+    logger.error("courses_search_error", {
+      requestId: req.requestId,
+      message: err.message,
+    });
+    return res.status(500).send("Server error searching courses");
   }
 });
 
 // Get details of a single active course
 router.get("/:id", async (req, res) => {
-  const { id } = req.params;
+  const id = parsePositiveInt(req.params.id);
+  if (!id) {
+    return res.status(400).json({ error: "Invalid course_id." });
+  }
+
   try {
-    // Get current semester if available
     const semesterResult = await pool.query(`
       SELECT semester_id FROM Semesters
       WHERE CURRENT_DATE BETWEEN start_date AND end_date LIMIT 1;
@@ -99,24 +125,31 @@ router.get("/:id", async (req, res) => {
           professor_name: null,
           semester_name: null,
         });
-      } else {
-        return res.status(404).json({ error: "Active course not found." });
       }
+      return res.status(404).json({ error: "Active course not found." });
     }
-    res.json(result.rows[0]);
+    return res.json(result.rows[0]);
   } catch (err) {
-    console.error(`Error fetching course with ID ${id}:`, err.message);
-    res.status(500).send("Server error fetching course details");
+    logger.error("courses_get_error", {
+      requestId: req.requestId,
+      courseId: id,
+      message: err.message,
+    });
+    return res.status(500).send("Server error fetching course details");
   }
 });
 
-// Get class schedule for a course
+// Get class schedule for a course (non-PII catalog data)
 router.get("/classes/:class_id/schedule", async (req, res) => {
-  const { class_id } = req.params;
+  const classId = parsePositiveInt(req.params.class_id);
+  if (!classId) {
+    return res.status(400).json({ error: "Invalid class_id." });
+  }
+
   try {
     const classCheck = await pool.query(
       "SELECT 1 FROM Classes WHERE class_id = $1 AND is_active = TRUE",
-      [class_id]
+      [classId]
     );
     if (classCheck.rows.length === 0) {
       return res
@@ -138,14 +171,15 @@ router.get("/classes/:class_id/schedule", async (req, res) => {
           ELSE 6 END,
         cs.start_time;
     `;
-    const result = await pool.query(query, [class_id]);
-    res.json(result.rows);
+    const result = await pool.query(query, [classId]);
+    return res.json(result.rows);
   } catch (err) {
-    console.error(
-      `Error fetching schedule for class ID ${class_id}:`,
-      err.message
-    );
-    res.status(500).send("Server error fetching class schedule");
+    logger.error("courses_class_schedule_error", {
+      requestId: req.requestId,
+      classId,
+      message: err.message,
+    });
+    return res.status(500).send("Server error fetching class schedule");
   }
 });
 

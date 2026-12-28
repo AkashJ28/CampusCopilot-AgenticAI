@@ -1,14 +1,21 @@
 const express = require("express");
 const router = express.Router();
 const pool = require("../db");
+const logger = require("../utils/logger");
+
+const ALLOWED_ROLES = new Set(["Student", "Professor", "Admin"]);
 
 function parsePositiveInt(raw) {
   const n = Number(raw);
   return Number.isInteger(n) && n > 0 ? n : null;
 }
 
-// Get weekly schedule for a specific active class offering
+// Get weekly schedule for a specific active class offering (non-PII catalog data)
 router.get("/:class_id/schedule", async (req, res) => {
+  if (!ALLOWED_ROLES.has(req.user?.role)) {
+    return res.status(403).json({ error: "Forbidden." });
+  }
+
   const classId = parsePositiveInt(req.params.class_id);
   if (!classId) {
     return res.status(400).json({ error: "Invalid class_id." });
@@ -40,26 +47,33 @@ router.get("/:class_id/schedule", async (req, res) => {
         cs.start_time;
     `;
     const result = await pool.query(query, [classId]);
-    res.json(result.rows);
+    return res.json(result.rows);
   } catch (err) {
-    console.error(
-      `Error fetching schedule for class ID ${classId}:`,
-      err.message
-    );
-    res.status(500).send("Server error fetching class schedule");
+    logger.error("classes_schedule_error", {
+      requestId: req.requestId,
+      classId,
+      message: err.message,
+    });
+    return res.status(500).send("Server error fetching class schedule");
   }
 });
 
-// Get enrolled active students for a specific active class offering
+// Get enrolled active students for a specific active class offering (Admin or owning Professor only)
 router.get("/:class_id/students", async (req, res) => {
   const classId = parsePositiveInt(req.params.class_id);
   if (!classId) {
     return res.status(400).json({ error: "Invalid class_id." });
   }
 
+  const role = req.user?.role;
+  const callerProfessorId = parsePositiveInt(req.user?.professorId);
+  if (role !== "Admin" && !(role === "Professor" && callerProfessorId)) {
+    return res.status(403).json({ error: "Forbidden." });
+  }
+
   try {
     const classCheck = await pool.query(
-      `SELECT cl.class_id, crs.course_name, s.name AS semester_name
+      `SELECT cl.class_id, cl.professor_id, crs.course_name, s.name AS semester_name
        FROM Classes cl
        JOIN Courses crs ON cl.course_id = crs.course_id
        JOIN Semesters s ON cl.semester_id = s.semester_id
@@ -72,6 +86,11 @@ router.get("/:class_id/students", async (req, res) => {
         .json({ error: "Active class offering not found." });
     }
 
+    const classRow = classCheck.rows[0];
+    if (role !== "Admin" && Number(classRow.professor_id) !== callerProfessorId) {
+      return res.status(403).json({ error: "Forbidden." });
+    }
+
     const result = await pool.query(
       `SELECT st.student_id, st.name, st.department, st.entry_date
        FROM Enrollments e
@@ -81,18 +100,19 @@ router.get("/:class_id/students", async (req, res) => {
       [classId]
     );
 
-    res.json({
-      class_id: classCheck.rows[0].class_id,
-      course_name: classCheck.rows[0].course_name,
-      semester_name: classCheck.rows[0].semester_name,
+    return res.json({
+      class_id: classRow.class_id,
+      course_name: classRow.course_name,
+      semester_name: classRow.semester_name,
       students: result.rows,
     });
   } catch (err) {
-    console.error(
-      `Error fetching students for class ID ${classId}:`,
-      err.message
-    );
-    res.status(500).send("Server error fetching class students");
+    logger.error("classes_students_error", {
+      requestId: req.requestId,
+      classId,
+      message: err.message,
+    });
+    return res.status(500).send("Server error fetching class students");
   }
 });
 

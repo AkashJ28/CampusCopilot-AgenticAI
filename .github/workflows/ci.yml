@@ -1,0 +1,130 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    name: Backend Tests & Audit
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
+
+      - name: Install backend dependencies
+        run: npm ci
+
+      - name: Run backend tests
+        env:
+          NODE_ENV: test
+          JWT_SECRET: ci-test-jwt-secret-placeholder-not-real
+        run: npm test
+
+      - name: Audit backend production dependencies
+        continue-on-error: true
+        run: npm audit --omit=dev --audit-level=high
+
+  frontend:
+    name: Frontend Build, CSP Check & Audit
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build frontend
+        env:
+          CI: "true"
+        run: npm run build
+
+      - name: Verify build/index.html has no inline script tags
+        run: |
+          python3 - <<'PY'
+          import re, sys
+          html = open("build/index.html", encoding="utf-8").read()
+          scripts = re.findall(r"<script\b([^>]*)>(.*?)</script>", html, flags=re.IGNORECASE | re.DOTALL)
+          inline = [
+              (attrs.strip(), body.strip()[:80])
+              for attrs, body in scripts
+              if not re.search(r"\bsrc\s*=", attrs, flags=re.IGNORECASE) or body.strip()
+          ]
+          if inline:
+              print("Inline <script> tag(s) found in build/index.html:", inline, file=sys.stderr)
+              sys.exit(1)
+          print(f"OK: {len(scripts)} external script tag(s), 0 inline.")
+          PY
+
+      - name: Audit frontend production dependencies
+        continue-on-error: true
+        run: npm audit --omit=dev --audit-level=high
+
+  ai-agent:
+    name: AI Agent Tests & Audit
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ai-agent
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: ai-agent/requirements.txt
+
+      - name: Install AI Agent dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run AI Agent unit tests
+        run: python -m unittest -v test_main.py
+
+      - name: Audit AI Agent dependencies
+        continue-on-error: true
+        run: |
+          pip install pip-audit
+          pip-audit -r requirements.txt
+
+  scripts:
+    name: Shell Script Syntax Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate shell scripts
+        run: bash -n start.sh scripts/backup_db.sh scripts/restore_db.sh

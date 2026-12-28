@@ -415,7 +415,7 @@
 
     function classifyCategory(entry) {
       const ev = entry.event || "";
-      if (ev.startsWith("auth_") || ev.includes("security") || entry.envelope?.alertKey === "rate_limit_burst" || entry.envelope?.alertKey === "security_id_mismatch") {
+      if (ev.startsWith("auth_") || ev.includes("security") || entry.envelope?.alertKey?.startsWith("rate_limit_burst") || entry.envelope?.alertKey === "security_id_mismatch") {
         return "SECURITY";
       }
       if (ev.startsWith("chat_") || ev.startsWith("ai_agent") || entry.envelope?.alertKey?.startsWith("ai_")) {

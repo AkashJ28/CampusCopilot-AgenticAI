@@ -1,8 +1,11 @@
 const axios = require("axios");
+const jwt = require("jsonwebtoken");
 require("dotenv").config();
 const logger = require("../utils/logger");
 const { sendCriticalAlert, resolveAlert } = require("./notifier");
 const { recordChatCompletion } = require("./metrics");
+
+const MAX_MESSAGE_LENGTH = 2000;
 
 const NON_REMEDIABLE_LLM_ERRORS = new Set([
   "RateLimitError",
@@ -90,16 +93,45 @@ function getDailyUsageState() {
  * daily cost caps, zero-trust identity injection, and telemetry.
  */
 async function askAgent({ user, message, requestId }) {
-  if (!message) {
+  if (typeof message !== "string" || message.trim().length === 0) {
     return { ok: false, statusCode: 400, error: "A message is required." };
+  }
+  if (message.length > MAX_MESSAGE_LENGTH) {
+    return {
+      ok: false,
+      statusCode: 400,
+      error: `Message must be ${MAX_MESSAGE_LENGTH} characters or fewer.`,
+    };
+  }
+  if (!user || user.userId == null || !user.role) {
+    return { ok: false, statusCode: 401, error: "Authentication required." };
   }
   if (!process.env.AI_AGENT_URL) {
     logger.error("ai_agent_config_missing", { requestId });
     return { ok: false, statusCode: 500, error: "AI Agent config error." };
   }
 
+  const internalApiSecret = process.env.INTERNAL_API_SECRET;
+  if (!internalApiSecret && process.env.NODE_ENV !== "test") {
+    logger.error("internal_api_secret_missing", { requestId });
+    return {
+      ok: false,
+      statusCode: 503,
+      error: "AI Agent auth configuration error.",
+    };
+  }
+
+  const jwtSecret = process.env.JWT_SECRET;
+  if (!jwtSecret) {
+    logger.error("jwt_secret_missing", { requestId });
+    return {
+      ok: false,
+      statusCode: 500,
+      error: "AI Agent auth configuration error.",
+    };
+  }
+
   const now = Date.now();
-  let isHalfOpenProbe = false;
   if (circuitBreaker.openUntil > now) {
     logger.warn("ai_agent_circuit_open", {
       requestId,
@@ -111,23 +143,22 @@ async function askAgent({ user, message, requestId }) {
       error: "AI service temporarily unavailable. Please try again shortly.",
     };
   }
-  if (circuitBreaker.openUntil > 0) {
-    if (circuitBreaker.halfOpenInFlight) {
-      return {
-        ok: false,
-        statusCode: 503,
-        error: "AI service temporarily unavailable. Please try again shortly.",
-      };
-    }
-    circuitBreaker.halfOpenInFlight = true;
-    isHalfOpenProbe = true;
+  if (circuitBreaker.openUntil > 0 && circuitBreaker.halfOpenInFlight) {
+    return {
+      ok: false,
+      statusCode: 503,
+      error: "AI service temporarily unavailable. Please try again shortly.",
+    };
   }
 
+  // Enforce DAILY_CHAT_LIMIT before acquiring halfOpenInFlight so a 429 never deadlocks half-open state.
+  let usage = null;
+  let dailyLimit = 0;
   if (process.env.ENABLE_RATE_LIMIT !== "false") {
     const parsedLimit = Number(process.env.DAILY_CHAT_LIMIT);
-    const dailyLimit =
+    dailyLimit =
       Number.isFinite(parsedLimit) && parsedLimit > 0 ? parsedLimit : 150;
-    const usage = getDailyUsageState();
+    usage = getDailyUsageState();
 
     if (usage.count >= dailyLimit) {
       if (!usage.blockedAlerted) {
@@ -154,41 +185,76 @@ async function askAgent({ user, message, requestId }) {
         error: "Daily AI usage limit reached. Please try again tomorrow.",
       };
     }
+  }
 
-    usage.count += 1;
-    const warnThreshold = Math.floor(dailyLimit * 0.8);
-    if (!usage.warned80 && usage.count >= warnThreshold) {
-      usage.warned80 = true;
-      sendCriticalAlert(
-        "ai_daily_cap_warning",
-        "Daily AI Usage Reached 80% Threshold",
-        {
-          date: usage.date,
-          count: usage.count,
-          limit: dailyLimit,
-          requestId,
-        },
-        {
-          severity: "WARNING",
-          remediable: false,
-          runbookHint: "Monitor Azure OpenAI usage; daily cap will block at 100%.",
-        }
-      ).catch(() => {});
-    }
+  let outboundToken;
+  try {
+    outboundToken = jwt.sign(
+      {
+        userId: user.userId,
+        role: user.role,
+        studentId: user.studentId ?? null,
+        professorId: user.professorId ?? null,
+        tokenVersion: user.tokenVersion ?? 0,
+        name: user.name ?? null,
+        entryDate: user.entryDate ?? null,
+      },
+      jwtSecret,
+      { expiresIn: "5m", algorithm: "HS256" }
+    );
+  } catch (signErr) {
+    logger.error("ai_agent_jwt_sign_failed", {
+      requestId,
+      message: signErr.message,
+    });
+    return {
+      ok: false,
+      statusCode: 500,
+      error: "AI Agent auth configuration error.",
+    };
+  }
+
+  let isHalfOpenProbe = false;
+  if (circuitBreaker.openUntil > 0) {
+    circuitBreaker.halfOpenInFlight = true;
+    isHalfOpenProbe = true;
   }
 
   const agentStartMs = Date.now();
   try {
+    if (usage) {
+      usage.count += 1;
+      const warnThreshold = Math.floor(dailyLimit * 0.8);
+      if (!usage.warned80 && usage.count >= warnThreshold) {
+        usage.warned80 = true;
+        sendCriticalAlert(
+          "ai_daily_cap_warning",
+          "Daily AI Usage Reached 80% Threshold",
+          {
+            date: usage.date,
+            count: usage.count,
+            limit: dailyLimit,
+            requestId,
+          },
+          {
+            severity: "WARNING",
+            remediable: false,
+            runbookHint: "Monitor Azure OpenAI usage; daily cap will block at 100%.",
+          }
+        ).catch(() => {});
+      }
+    }
+
     const agentPayload = {
-      query: message,
+      query: message.trim(),
       user_identity: {
         userId: user.userId,
         role: user.role,
-        studentId: user.studentId,
-        professorId: user.professorId,
-        name: user.name,
-        email: user.email,
-        entryDate: user.entryDate,
+        studentId: user.studentId ?? null,
+        professorId: user.professorId ?? null,
+        name: user.name ?? null,
+        email: user.email ?? null,
+        entryDate: user.entryDate ?? null,
       },
     };
 
@@ -199,7 +265,12 @@ async function askAgent({ user, message, requestId }) {
     });
 
     const aiAgentBaseUrl = process.env.AI_AGENT_URL.replace(/\/+$/, "");
-    const headers = {};
+    const headers = {
+      Authorization: `Bearer ${outboundToken}`,
+    };
+    if (internalApiSecret) {
+      headers["X-Internal-Key"] = internalApiSecret;
+    }
     if (requestId) {
       headers["X-Request-Id"] = requestId;
     }
@@ -246,6 +317,36 @@ async function askAgent({ user, message, requestId }) {
         ok: false,
         statusCode: 502,
         error: "AI service encountered an error. Please try again.",
+      };
+    }
+
+    const reply = aiAgentResponse.data?.response;
+    if (typeof reply !== "string" || reply.trim().length === 0) {
+      recordBreakerFailure(requestId);
+      logger.error("ai_agent_invalid_response", {
+        requestId,
+        responseType: typeof reply,
+        aiAgentLatencyMs,
+      });
+      sendCriticalAlert(
+        "ai_agent_upstream_error",
+        "AI Agent Returned Invalid Response",
+        {
+          requestId,
+          responseType: typeof reply,
+          aiAgentLatencyMs,
+        },
+        {
+          severity: "CRITICAL",
+          remediable: false,
+          runbookHint: "Inspect FastAPI /ask response schema by requestId.",
+        }
+      ).catch(() => {});
+
+      return {
+        ok: false,
+        statusCode: 502,
+        error: "AI service returned an invalid response. Please try again.",
       };
     }
 
@@ -314,16 +415,16 @@ async function askAgent({ user, message, requestId }) {
 
     return {
       ok: true,
-      reply: aiAgentResponse.data.response,
+      reply,
       metadata,
     };
   } catch (err) {
-    if (isHalfOpenProbe) {
-      circuitBreaker.halfOpenInFlight = false;
-    }
     const httpStatus = err.response?.status;
     if (!httpStatus || httpStatus >= 500) {
       recordBreakerFailure(requestId);
+    } else if (isHalfOpenProbe) {
+      // Avoid leaving the breaker stuck in half-open when a probe receives a 4xx
+      resetBreaker();
     }
     const status = httpStatus || "network";
     const aiAgentLatencyMs = Date.now() - agentStartMs;
@@ -353,6 +454,10 @@ async function askAgent({ user, message, requestId }) {
       statusCode: 500,
       error: "Error processing your request via AI Agent.",
     };
+  } finally {
+    if (isHalfOpenProbe) {
+      circuitBreaker.halfOpenInFlight = false;
+    }
   }
 }
 

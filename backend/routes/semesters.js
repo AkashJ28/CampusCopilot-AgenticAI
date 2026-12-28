@@ -2,12 +2,22 @@ const express = require("express");
 const router = express.Router();
 const pool = require("../db");
 const { DateTime } = require("luxon");
-const { ensureResearchColumns } = require("../services/schemaEnsure");
+const logger = require("../utils/logger");
+
+const ALLOWED_ROLES = new Set(["Student", "Professor", "Admin"]);
+
+function requireAnyRole(req, res, next) {
+  if (!ALLOWED_ROLES.has(req.user?.role)) {
+    return res.status(403).json({ error: "Forbidden." });
+  }
+  return next();
+}
+
+router.use(requireAnyRole);
 
 // Get current semester
 router.get("/current", async (req, res) => {
   try {
-    await ensureResearchColumns();
     const today = DateTime.now().toISODate();
 
     const semesterQuery = `
@@ -37,8 +47,11 @@ router.get("/current", async (req, res) => {
 
     return res.json({ ...fallbackResult.rows[0], is_current_by_date: false });
   } catch (err) {
-    console.error("Error getting current semester:", err.message);
-    res.status(500).send("Server error");
+    logger.error("semesters_current_error", {
+      requestId: req.requestId,
+      message: err.message,
+    });
+    return res.status(500).send("Server error");
   }
 });
 
@@ -48,10 +61,13 @@ router.get("/", async (req, res) => {
     const result = await pool.query(
       "SELECT * FROM Semesters ORDER BY start_date DESC"
     );
-    res.json(result.rows);
+    return res.json(result.rows);
   } catch (err) {
-    console.error("Error fetching semesters:", err.message);
-    res.status(500).send("Server error");
+    logger.error("semesters_list_error", {
+      requestId: req.requestId,
+      message: err.message,
+    });
+    return res.status(500).send("Server error");
   }
 });
 

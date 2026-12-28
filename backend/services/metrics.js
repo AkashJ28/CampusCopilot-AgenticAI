@@ -93,7 +93,7 @@ function trackSecuritySignals(entry) {
     securityStats.upstreamErrors += 1;
   } else if (ev === "alert_firing") {
     const key = entry.envelope?.alertKey;
-    if (key === "rate_limit_burst") securityStats.rateLimitBursts += 1;
+    if (key && key.startsWith("rate_limit_burst")) securityStats.rateLimitBursts += 1;
     else if (key === "security_id_mismatch") securityStats.idMismatchBlocks += 1;
   }
 }

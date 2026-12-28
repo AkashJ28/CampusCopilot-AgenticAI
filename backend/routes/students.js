@@ -2,49 +2,81 @@ const express = require("express");
 const router = express.Router();
 const pool = require("../db");
 const { DateTime } = require("luxon");
-const { ensureResearchColumns } = require("../services/schemaEnsure");
+const logger = require("../utils/logger");
 
 function parsePositiveInt(raw) {
   const n = Number(raw);
   return Number.isInteger(n) && n > 0 ? n : null;
 }
 
+function requireStudentSelf(req, res) {
+  if (req.user?.role !== "Student") {
+    res.status(403).json({ error: "Access denied. Not a student." });
+    return null;
+  }
+  const studentId = parsePositiveInt(req.user?.studentId);
+  if (!studentId) {
+    res.status(403).json({ error: "Access denied. Not a student." });
+    return null;
+  }
+  return studentId;
+}
+
+function canAccessStudent(req, targetStudentId) {
+  if (req.user?.role === "Admin") return true;
+  if (
+    req.user?.role === "Student" &&
+    parsePositiveInt(req.user?.studentId) === targetStudentId
+  ) {
+    return true;
+  }
+  return false;
+}
+
 // Logged-in student profile
 router.get("/me", async (req, res) => {
-  const studentId = req.user.studentId;
-  if (!studentId)
-    return res.status(403).json({ error: "Access denied. Not a student." });
+  const studentId = requireStudentSelf(req, res);
+  if (!studentId) return;
 
   try {
     const result = await pool.query(
       "SELECT student_id, name, department, entry_date FROM students WHERE student_id = $1 AND is_active = TRUE",
       [studentId]
     );
-    if (result.rows.length === 0)
+    if (result.rows.length === 0) {
       return res
         .status(404)
         .json({ error: "Student profile not found or inactive." });
+    }
 
-    res.json(result.rows[0]);
+    return res.json(result.rows[0]);
   } catch (err) {
-    console.error(
-      `Error fetching profile for student ${studentId}:`,
-      err.message
-    );
-    res.status(500).send("Server error fetching profile");
+    logger.error("students_me_error", {
+      requestId: req.requestId,
+      studentId,
+      message: err.message,
+    });
+    return res.status(500).send("Server error fetching profile");
   }
 });
 
 // Logged-in student schedule
 router.get("/me/schedule", async (req, res) => {
-  const studentId = req.user.studentId;
+  const studentId = requireStudentSelf(req, res);
+  if (!studentId) return;
+
   const { semester_id, day } = req.query;
-  if (!studentId)
-    return res.status(403).json({ error: "Access denied. Not a student." });
+  let parsedSemesterId = null;
+  if (semester_id !== undefined && semester_id !== "") {
+    parsedSemesterId = parsePositiveInt(semester_id);
+    if (!parsedSemesterId) {
+      return res.status(400).json({ error: "Invalid semester_id." });
+    }
+  }
 
   try {
     let query = `
-      SELECT crs.course_name, cs.day_of_week, cs.start_time, cs.end_time, cs.room, 
+      SELECT crs.course_name, cs.day_of_week, cs.start_time, cs.end_time, cs.room,
              p.name as professor_name, cl.class_id
       FROM ClassSchedule AS cs
       JOIN Classes AS cl ON cs.class_id = cl.class_id
@@ -56,49 +88,67 @@ router.get("/me/schedule", async (req, res) => {
     const params = [studentId];
     let paramCount = 1;
 
-    if (semester_id)
-      (query += ` AND cl.semester_id = $${++paramCount}`),
-        params.push(semester_id);
-    if (day)
-      (query += ` AND LOWER(cs.day_of_week) = LOWER($${++paramCount})`),
-        params.push(String(day).trim());
+    if (parsedSemesterId) {
+      query += ` AND cl.semester_id = $${++paramCount}`;
+      params.push(parsedSemesterId);
+    }
+    if (day) {
+      query += ` AND LOWER(cs.day_of_week) = LOWER($${++paramCount})`;
+      params.push(String(day).trim());
+    }
 
     query += ` ORDER BY cs.start_time;`;
     const result = await pool.query(query, params);
-    res.json(result.rows);
+    return res.json(result.rows);
   } catch (err) {
-    console.error(`Error fetching schedule for ${studentId}:`, err.message);
-    res.status(500).send("Server error fetching schedule");
+    logger.error("students_me_schedule_error", {
+      requestId: req.requestId,
+      studentId,
+      message: err.message,
+    });
+    return res.status(500).send("Server error fetching schedule");
   }
 });
 
 // Logged-in student enrollments
 router.get("/me/enrollments", async (req, res) => {
-  const studentId = req.user.studentId;
-  const entryDate = req.user.entryDate;
-  const { semester_id, relative_sem } = req.query;
-  if (!studentId)
-    return res.status(403).json({ error: "Access denied. Not a student." });
+  const studentId = requireStudentSelf(req, res);
+  if (!studentId) return;
 
-  let targetSemesterId = semester_id;
+  const entryDate = req.user?.entryDate;
+  const { semester_id, relative_sem } = req.query;
+  let targetSemesterId = null;
+
+  if (semester_id !== undefined && semester_id !== "") {
+    targetSemesterId = parsePositiveInt(semester_id);
+    if (!targetSemesterId) {
+      return res.status(400).json({ error: "Invalid semester_id." });
+    }
+  }
 
   try {
-    await ensureResearchColumns();
-
-    if (relative_sem) {
-      const offset = parseInt(relative_sem, 10) - 1;
-      if (isNaN(offset) || offset < 0)
+    if (relative_sem !== undefined && relative_sem !== "") {
+      if (!entryDate) {
+        return res
+          .status(403)
+          .json({ error: "Access denied or missing entry date." });
+      }
+      const rel = parsePositiveInt(relative_sem);
+      if (!rel) {
         return res.status(400).json({ error: "Invalid relative_sem value." });
+      }
+      const offset = rel - 1;
 
       const semesterIdQuery = `
         SELECT semester_id FROM Semesters
         WHERE start_date >= $1 ORDER BY start_date OFFSET $2 LIMIT 1;
       `;
       const semRes = await pool.query(semesterIdQuery, [entryDate, offset]);
-      if (semRes.rows.length === 0)
+      if (semRes.rows.length === 0) {
         return res.status(404).json({
-          error: `No semester found for relative_sem ${relative_sem}.`,
+          error: `No semester found for relative_sem ${rel}.`,
         });
+      }
 
       targetSemesterId = semRes.rows[0].semester_id;
     }
@@ -115,24 +165,28 @@ router.get("/me/enrollments", async (req, res) => {
     const params = [studentId];
     let paramCount = 1;
 
-    if (targetSemesterId)
-      (query += ` AND cl.semester_id = $${++paramCount}`),
-        params.push(targetSemesterId);
+    if (targetSemesterId) {
+      query += ` AND cl.semester_id = $${++paramCount}`;
+      params.push(targetSemesterId);
+    }
 
     query += ` ORDER BY s.start_date DESC, crs.course_name;`;
     const result = await pool.query(query, params);
-    res.json(result.rows);
+    return res.json(result.rows);
   } catch (err) {
-    console.error(`Error fetching enrollments for ${studentId}:`, err.message);
-    res.status(500).send("Server error fetching enrollments");
+    logger.error("students_me_enrollments_error", {
+      requestId: req.requestId,
+      studentId,
+      message: err.message,
+    });
+    return res.status(500).send("Server error fetching enrollments");
   }
 });
 
 // Logged-in student placements
 router.get("/me/placements", async (req, res) => {
-  const studentId = req.user.studentId;
-  if (!studentId)
-    return res.status(403).json({ error: "Access denied. Not a student." });
+  const studentId = requireStudentSelf(req, res);
+  if (!studentId) return;
 
   try {
     const query = `
@@ -143,21 +197,28 @@ router.get("/me/placements", async (req, res) => {
       ORDER BY r.company_name;
     `;
     const result = await pool.query(query, [studentId]);
-    res.json(result.rows);
+    return res.json(result.rows);
   } catch (err) {
-    console.error(`Error fetching placements for ${studentId}:`, err.message);
-    res.status(500).send("Server error fetching placements");
+    logger.error("students_me_placements_error", {
+      requestId: req.requestId,
+      studentId,
+      message: err.message,
+    });
+    return res.status(500).send("Server error fetching placements");
   }
 });
 
 // Logged-in student's current semester
 router.get("/me/current-semester", async (req, res) => {
-  const studentId = req.user.studentId;
-  const entryDateString = req.user.entryDate;
-  if (!studentId || !entryDateString)
+  const studentId = requireStudentSelf(req, res);
+  if (!studentId) return;
+
+  const entryDateString = req.user?.entryDate;
+  if (!entryDateString) {
     return res
       .status(403)
       .json({ error: "Access denied or missing entry date." });
+  }
 
   try {
     const today = DateTime.now().toISODate();
@@ -167,42 +228,48 @@ router.get("/me/current-semester", async (req, res) => {
       [today]
     );
 
-    if (semesterResult.rows.length === 0)
+    if (semesterResult.rows.length === 0) {
       return res.status(404).json({ error: "No current semester found." });
+    }
 
     const currentSemester = semesterResult.rows[0];
-    const studentEntryDate = DateTime.fromISO(entryDateString);
-    const semesterStartDate = DateTime.fromJSDate(currentSemester.start_date);
+    const studentEntryDate = DateTime.fromISO(String(entryDateString));
+    const semesterStartDate =
+      currentSemester.start_date instanceof Date
+        ? DateTime.fromJSDate(currentSemester.start_date)
+        : DateTime.fromISO(String(currentSemester.start_date));
     const diffInMonths = semesterStartDate.diff(
       studentEntryDate,
       "months"
     ).months;
     const relativeSemesterNumber = Math.floor(diffInMonths / 6 + 0.1) + 1;
 
-    res.json({
+    return res.json({
       current_semester_id: currentSemester.semester_id,
       current_semester_name: currentSemester.name,
       relative_semester_number: relativeSemesterNumber,
     });
   } catch (err) {
-    console.error(
-      `Error calculating current semester for ${studentId}:`,
-      err.message
-    );
-    res.status(500).send("Server error calculating semester");
+    logger.error("students_me_current_semester_error", {
+      requestId: req.requestId,
+      studentId,
+      message: err.message,
+    });
+    return res.status(500).send("Server error calculating semester");
   }
 });
 
-// Public: student profile by ID (includes CGPA & cleared credits)
+// Student profile by ID (Admin or owning Student only)
 router.get("/:id", async (req, res) => {
   const id = parsePositiveInt(req.params.id);
   if (!id) {
     return res.status(400).json({ error: "Invalid student_id." });
   }
+  if (!canAccessStudent(req, id)) {
+    return res.status(403).json({ error: "Forbidden." });
+  }
 
   try {
-    await ensureResearchColumns();
-
     const studentRes = await pool.query(
       "SELECT student_id, name, department, entry_date FROM Students WHERE student_id = $1 AND is_active = TRUE",
       [id]
@@ -241,30 +308,47 @@ router.get("/:id", async (req, res) => {
     student.cleared_credits = Number(perf.cleared_credits) || 0;
     student.total_credits = Number(perf.total_credits) || 0;
 
-    res.json(student);
+    return res.json(student);
   } catch (err) {
-    console.error(`Error fetching profile for student ${id}:`, err.message);
-    res.status(500).send("Server error fetching profile");
+    logger.error("students_profile_error", {
+      requestId: req.requestId,
+      studentId: id,
+      message: err.message,
+    });
+    return res.status(500).send("Server error fetching profile");
   }
 });
 
-// Public: student schedule by ID
+// Student schedule by ID (Admin or owning Student only)
 router.get("/:id/schedule", async (req, res) => {
   const id = parsePositiveInt(req.params.id);
   if (!id) {
     return res.status(400).json({ error: "Invalid student_id." });
   }
+  if (!canAccessStudent(req, id)) {
+    return res.status(403).json({ error: "Forbidden." });
+  }
+
   const { semester_id, day } = req.query;
+  let parsedSemesterId = null;
+  if (semester_id !== undefined && semester_id !== "") {
+    parsedSemesterId = parsePositiveInt(semester_id);
+    if (!parsedSemesterId) {
+      return res.status(400).json({ error: "Invalid semester_id." });
+    }
+  }
+
   try {
     const studentCheck = await pool.query(
       "SELECT 1 FROM Students WHERE student_id = $1 AND is_active = TRUE",
       [id]
     );
-    if (studentCheck.rows.length === 0)
+    if (studentCheck.rows.length === 0) {
       return res.status(404).json({ error: "Active student not found." });
+    }
 
     let query = `
-      SELECT crs.course_name, cs.day_of_week, cs.start_time, cs.end_time, cs.room, 
+      SELECT crs.course_name, cs.day_of_week, cs.start_time, cs.end_time, cs.room,
              p.name as professor_name, cl.class_id
       FROM ClassSchedule AS cs
       JOIN Classes AS cl ON cs.class_id = cl.class_id
@@ -275,38 +359,55 @@ router.get("/:id/schedule", async (req, res) => {
     `;
     const params = [id];
     let paramCount = 1;
-    if (semester_id)
-      (query += ` AND cl.semester_id = $${++paramCount}`),
-        params.push(semester_id);
-    if (day)
-      (query += ` AND LOWER(cs.day_of_week) = LOWER($${++paramCount})`),
-        params.push(String(day).trim());
+    if (parsedSemesterId) {
+      query += ` AND cl.semester_id = $${++paramCount}`;
+      params.push(parsedSemesterId);
+    }
+    if (day) {
+      query += ` AND LOWER(cs.day_of_week) = LOWER($${++paramCount})`;
+      params.push(String(day).trim());
+    }
 
     query += ` ORDER BY cs.start_time;`;
     const result = await pool.query(query, params);
-    res.json(result.rows);
+    return res.json(result.rows);
   } catch (err) {
-    console.error(`Error fetching schedule for ${id}:`, err.message);
-    res.status(500).send("Server error fetching schedule");
+    logger.error("students_schedule_error", {
+      requestId: req.requestId,
+      studentId: id,
+      message: err.message,
+    });
+    return res.status(500).send("Server error fetching schedule");
   }
 });
 
-// Public: student enrollments by ID
+// Student enrollments by ID (Admin or owning Student only)
 router.get("/:id/enrollments", async (req, res) => {
   const id = parsePositiveInt(req.params.id);
   if (!id) {
     return res.status(400).json({ error: "Invalid student_id." });
   }
-  const { semester_id, status } = req.query;
-  try {
-    await ensureResearchColumns();
+  if (!canAccessStudent(req, id)) {
+    return res.status(403).json({ error: "Forbidden." });
+  }
 
+  const { semester_id, status } = req.query;
+  let parsedSemesterId = null;
+  if (semester_id !== undefined && semester_id !== "") {
+    parsedSemesterId = parsePositiveInt(semester_id);
+    if (!parsedSemesterId) {
+      return res.status(400).json({ error: "Invalid semester_id." });
+    }
+  }
+
+  try {
     const studentCheck = await pool.query(
       "SELECT 1 FROM Students WHERE student_id = $1 AND is_active = TRUE",
       [id]
     );
-    if (studentCheck.rows.length === 0)
+    if (studentCheck.rows.length === 0) {
       return res.status(404).json({ error: "Active student not found." });
+    }
 
     let query = `
       SELECT crs.course_name, crs.credits, crs.department, cl.class_id,
@@ -319,9 +420,9 @@ router.get("/:id/enrollments", async (req, res) => {
     `;
     const params = [id];
     let paramCount = 1;
-    if (semester_id) {
+    if (parsedSemesterId) {
       query += ` AND cl.semester_id = $${++paramCount}`;
-      params.push(semester_id);
+      params.push(parsedSemesterId);
     }
     if (status) {
       const normalizedStatus = String(status).trim().toLowerCase();
@@ -335,26 +436,35 @@ router.get("/:id/enrollments", async (req, res) => {
 
     query += ` ORDER BY s.start_date DESC, crs.course_name;`;
     const result = await pool.query(query, params);
-    res.json(result.rows);
+    return res.json(result.rows);
   } catch (err) {
-    console.error(`Error fetching enrollments for ${id}:`, err.message);
-    res.status(500).send("Server error fetching enrollments");
+    logger.error("students_enrollments_error", {
+      requestId: req.requestId,
+      studentId: id,
+      message: err.message,
+    });
+    return res.status(500).send("Server error fetching enrollments");
   }
 });
 
-// Public: student placement applications by ID
+// Student placement applications by ID (Admin or owning Student only)
 router.get("/:id/placements", async (req, res) => {
   const id = parsePositiveInt(req.params.id);
   if (!id) {
     return res.status(400).json({ error: "Invalid student_id." });
   }
+  if (!canAccessStudent(req, id)) {
+    return res.status(403).json({ error: "Forbidden." });
+  }
+
   try {
     const studentCheck = await pool.query(
       "SELECT 1 FROM Students WHERE student_id = $1 AND is_active = TRUE",
       [id]
     );
-    if (studentCheck.rows.length === 0)
+    if (studentCheck.rows.length === 0) {
       return res.status(404).json({ error: "Active student not found." });
+    }
 
     const query = `
       SELECT r.company_id, r.company_name, r.job_roles, p.status, p.ctc_lpa
@@ -364,10 +474,14 @@ router.get("/:id/placements", async (req, res) => {
       ORDER BY r.company_name;
     `;
     const result = await pool.query(query, [id]);
-    res.json(result.rows);
+    return res.json(result.rows);
   } catch (err) {
-    console.error(`Error fetching placements for ${id}:`, err.message);
-    res.status(500).send("Server error fetching placements");
+    logger.error("students_placements_error", {
+      requestId: req.requestId,
+      studentId: id,
+      message: err.message,
+    });
+    return res.status(500).send("Server error fetching placements");
   }
 });
 

@@ -1,5 +1,6 @@
 require("dotenv").config();
 const crypto = require("crypto");
+const fs = require("fs");
 const path = require("path");
 const express = require("express");
 const cors = require("cors");
@@ -35,7 +36,73 @@ const semesterRoutes = require("./routes/semesters");
 const placementsRoutes = require("./routes/placements");
 
 const app = express();
+app.disable("x-powered-by");
 let lastKnownPythonRssMb = null;
+
+const REQUEST_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
+const OPS_HTML_PATH = path.join(__dirname, "views", "ops.html");
+const API_CSP = "default-src 'none'; frame-ancestors 'none'; base-uri 'none'";
+
+function resolveRequestId(raw) {
+  if (typeof raw === "string" && REQUEST_ID_RE.test(raw)) {
+    return raw;
+  }
+  return crypto.randomUUID();
+}
+
+function getSafeLogPath(req) {
+  return String(req.originalUrl || req.url || "").split("?")[0];
+}
+
+function writeStderrStack(event, requestId, stack) {
+  if (!stack) return;
+  const line = JSON.stringify({
+    timestamp: new Date().toISOString(),
+    level: "ERROR",
+    service: logger.SERVICE_NAME,
+    event: `${event}_stack`,
+    requestId,
+    stack: logger.redactAndTruncateString(String(stack)),
+  });
+  process.stderr.write(`${line}\n`);
+}
+
+function buildOpsHtmlCsp(filePath) {
+  try {
+    const html = fs.readFileSync(filePath, "utf8").replace(/\r\n/g, "\n");
+    const hashTags = (tag) => {
+      const regex = new RegExp(`<${tag}(?:\\s[^>]*)?>([\\s\\S]*?)<\\/${tag}>`, "gi");
+      const hashes = [];
+      let match;
+      while ((match = regex.exec(html)) !== null) {
+        const digest = crypto
+          .createHash("sha256")
+          .update(match[1], "utf8")
+          .digest("base64");
+        hashes.push(`'sha256-${digest}'`);
+      }
+      return hashes;
+    };
+    const scriptHashes = hashTags("script");
+    const styleHashes = hashTags("style");
+    const scriptSrc = scriptHashes.length > 0 ? scriptHashes.join(" ") : "'none'";
+    const styleSrc = styleHashes.length > 0 ? styleHashes.join(" ") : "'none'";
+    return [
+      "default-src 'none'",
+      `script-src ${scriptSrc}`,
+      `style-src ${styleSrc}`,
+      "connect-src 'self'",
+      "img-src 'self' data:",
+      "frame-ancestors 'none'",
+      "base-uri 'none'",
+      "form-action 'self'",
+    ].join("; ");
+  } catch {
+    return API_CSP;
+  }
+}
+
+const OPS_DASHBOARD_CSP = buildOpsHtmlCsp(OPS_HTML_PATH);
 
 // Trust first proxy (e.g. Render/Nginx) so rate limiters inspect real client IPs
 app.set("trust proxy", 1);
@@ -89,11 +156,95 @@ function verifyOpsSession(token, secret) {
   return timingSafeEqualStr(sig, expectedSig);
 }
 
+const HEALTH_AUTH_MAX_KEYS = 5000;
+const healthAuthFailures = new Map();
+const healthAuthWindowMinutes = Number(process.env.RATE_LIMIT_WINDOW_MINUTES) || 15;
+const healthAuthWindowMs = healthAuthWindowMinutes * 60 * 1000;
+
+const healthAuthCleanupInterval = setInterval(() => {
+  const now = Date.now();
+  for (const [key, entry] of healthAuthFailures.entries()) {
+    if (entry.resetAt <= now) {
+      healthAuthFailures.delete(key);
+    }
+  }
+}, healthAuthWindowMs);
+if (typeof healthAuthCleanupInterval.unref === "function") {
+  healthAuthCleanupInterval.unref();
+}
+
+function getHealthAuthMaxFailures() {
+  const parsed = Number(process.env.HEALTH_AUTH_RATE_LIMIT_MAX);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 10;
+}
+
+function getHealthAuthFailureKey(req) {
+  return String(req.ip || req.socket?.remoteAddress || "unknown");
+}
+
+function isHealthAuthBlocked(req) {
+  if (process.env.ENABLE_RATE_LIMIT === "false") {
+    return { blocked: false, resetSeconds: 0 };
+  }
+  const key = getHealthAuthFailureKey(req);
+  const entry = healthAuthFailures.get(key);
+  if (!entry) return { blocked: false, resetSeconds: 0 };
+  const now = Date.now();
+  if (entry.resetAt <= now) {
+    healthAuthFailures.delete(key);
+    return { blocked: false, resetSeconds: 0 };
+  }
+  const maxFailures = getHealthAuthMaxFailures();
+  if (entry.count >= maxFailures) {
+    return {
+      blocked: true,
+      resetSeconds: Math.max(1, Math.ceil((entry.resetAt - now) / 1000)),
+    };
+  }
+  return { blocked: false, resetSeconds: 0 };
+}
+
+function recordHealthAuthFailure(req) {
+  if (process.env.ENABLE_RATE_LIMIT === "false") return;
+  const key = getHealthAuthFailureKey(req);
+  const now = Date.now();
+  let entry = healthAuthFailures.get(key);
+  if (!entry || entry.resetAt <= now) {
+    if (healthAuthFailures.size >= HEALTH_AUTH_MAX_KEYS) {
+      const oldestKey = healthAuthFailures.keys().next().value;
+      if (oldestKey !== undefined) {
+        healthAuthFailures.delete(oldestKey);
+      }
+    }
+    entry = { count: 0, resetAt: now + healthAuthWindowMs };
+    healthAuthFailures.set(key, entry);
+  }
+  entry.count += 1;
+  const maxFailures = getHealthAuthMaxFailures();
+  if (entry.count === maxFailures) {
+    sendCriticalAlert(
+      "health_auth_rate_limit",
+      "Ops Health Secret Brute-Force Blocked",
+      {
+        route: getSafeLogPath(req),
+        count: entry.count,
+        max: maxFailures,
+        requestId: req.requestId,
+      },
+      {
+        severity: "WARNING",
+        remediable: false,
+        runbookHint: "Inspect client IP for repeated invalid X-Health-Secret attempts.",
+      }
+    ).catch(() => {});
+  }
+}
+
 function hasValidHealthSecret(req) {
   const expected = process.env.HEALTH_READY_SECRET;
   if (!expected) {
-    // Fail closed in production; allow unconfigured secret only in local/test runs
-    return process.env.NODE_ENV !== "production";
+    // Fail closed in all non-test environments
+    return process.env.NODE_ENV === "test";
   }
 
   const headerSecret = req.header("X-Health-Secret");
@@ -109,14 +260,42 @@ function hasValidHealthSecret(req) {
   return false;
 }
 
-function buildOpsLoginHtml() {
+function authorizeHealthRequest(req, res) {
+  const expected = process.env.HEALTH_READY_SECRET;
+  if (!expected) {
+    return hasValidHealthSecret(req);
+  }
+
+  const headerSecret = req.header("X-Health-Secret");
+  if (headerSecret !== undefined && headerSecret !== "") {
+    const blockState = isHealthAuthBlocked(req);
+    if (blockState.blocked) {
+      res.setHeader("Retry-After", String(blockState.resetSeconds));
+      res.status(429).json({
+        error: "Too many invalid health secret attempts. Please try again later.",
+      });
+      return null;
+    }
+
+    if (timingSafeEqualStr(headerSecret, expected)) {
+      return true;
+    }
+
+    recordHealthAuthFailure(req);
+    return false;
+  }
+
+  return hasValidHealthSecret(req);
+}
+
+function buildOpsLoginHtml(nonce) {
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Campus Copilot — Admin Ops Login</title>
-  <style>
+  <style nonce="${nonce}">
     body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #0b1020; color: #e2e8f0; font-family: system-ui, -apple-system, sans-serif; }
     .card { width: 100%; max-width: 360px; background: #121a30; border: 1px solid #24304d; border-radius: 10px; padding: 24px; box-sizing: border-box; }
     h1 { margin: 0 0 8px; font-size: 18px; }
@@ -135,7 +314,7 @@ function buildOpsLoginHtml() {
     <button type="submit">Sign In</button>
     <div class="err" id="err"></div>
   </form>
-  <script>
+  <script nonce="${nonce}">
     document.getElementById("ops-login-form").addEventListener("submit", async (e) => {
       e.preventDefault();
       const errEl = document.getElementById("err");
@@ -181,7 +360,7 @@ function buildMetricsPayload() {
 // Request ID + structured request logging middleware
 app.use((req, res, next) => {
   const startNs = process.hrtime.bigint();
-  const requestId = req.header("X-Request-Id") || crypto.randomUUID();
+  const requestId = resolveRequestId(req.header("X-Request-Id"));
   req.requestId = requestId;
   res.setHeader("X-Request-Id", requestId);
 
@@ -190,17 +369,17 @@ app.use((req, res, next) => {
       (Number(process.hrtime.bigint() - startNs) / 1e6).toFixed(1)
     );
     recordHttpStatus(res.statusCode, latencyMs);
-    const path = req.originalUrl || req.url;
+    const safePath = getSafeLogPath(req);
 
     if (
       (req.method === "GET" || req.method === "HEAD") &&
-      path === "/api/health" &&
+      safePath === "/api/health" &&
       res.statusCode < 400
     ) {
       logger.debug("http_request", {
         requestId,
         method: req.method,
-        path,
+        path: safePath,
         statusCode: res.statusCode,
         latencyMs,
       });
@@ -210,7 +389,7 @@ app.use((req, res, next) => {
     logger.info("http_request", {
       requestId,
       method: req.method,
-      path,
+      path: safePath,
       statusCode: res.statusCode,
       latencyMs,
     });
@@ -219,26 +398,106 @@ app.use((req, res, next) => {
   next();
 });
 
-const allowedOrigins = (process.env.FRONTEND_URL || "http://localhost:3000")
-  .split(",")
-  .map((origin) => origin.trim().replace(/\/+$/, ""))
-  .filter(Boolean);
+// HTTP security headers middleware (no external dependencies)
+app.use((req, res, next) => {
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("X-Frame-Options", "DENY");
+  res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
+  res.setHeader("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
+  if (process.env.NODE_ENV === "production" || req.secure) {
+    res.setHeader(
+      "Strict-Transport-Security",
+      "max-age=31536000; includeSubDomains"
+    );
+  }
+  res.setHeader("Content-Security-Policy", API_CSP);
+  next();
+});
+
+function parseOriginList(raw) {
+  const origins = [];
+  let hadWildcard = false;
+  if (typeof raw !== "string" || raw.trim() === "") {
+    return { origins, hadWildcard };
+  }
+  for (const part of raw.split(",")) {
+    const normalized = part.trim().replace(/\/+$/, "");
+    if (!normalized) continue;
+    if (normalized === "*" || normalized.includes("*")) {
+      hadWildcard = true;
+      continue;
+    }
+    origins.push(normalized);
+  }
+  return { origins, hadWildcard };
+}
+
+let lastWarnedFrontendUrl = null;
+let lastWarnedMissingProdOrigin = false;
+
+function getAllowedCorsOrigins() {
+  const rawFrontend = process.env.FRONTEND_URL;
+  const isProd = process.env.NODE_ENV === "production";
+  const parsedFrontend = parseOriginList(rawFrontend);
+
+  if (parsedFrontend.hadWildcard && lastWarnedFrontendUrl !== rawFrontend) {
+    lastWarnedFrontendUrl = rawFrontend;
+    logger.error("cors_wildcard_forbidden", {
+      message: "FRONTEND_URL contains wildcard '*' which is forbidden with credentials: true.",
+    });
+  }
+
+  let origins = parsedFrontend.origins;
+  if (origins.length === 0 && !parsedFrontend.hadWildcard) {
+    if (!rawFrontend || rawFrontend.trim() === "") {
+      if (isProd) {
+        if (!lastWarnedMissingProdOrigin) {
+          lastWarnedMissingProdOrigin = true;
+          logger.error("cors_frontend_url_missing_in_production", {
+            message: "FRONTEND_URL is unset in production; cross-origin requests will be rejected.",
+          });
+        }
+      } else {
+        origins = ["http://localhost:3000"];
+      }
+    }
+  }
+
+  const parsedPublic = parseOriginList(process.env.PUBLIC_BASE_URL);
+  return {
+    allowedSet: new Set([...origins, ...parsedPublic.origins]),
+    isProd,
+  };
+}
+
+function isLoopbackSameOrigin(req, normalizedOrigin) {
+  const host = req.get("host");
+  if (!host || !/^(127\.0\.0\.1|localhost)(:\d+)?$/i.test(host)) {
+    return false;
+  }
+  return normalizedOrigin === `${req.protocol}://${host}`;
+}
+
+// Validate CORS configuration at startup
+getAllowedCorsOrigins();
 
 app.use(
   cors((req, callback) => {
     const origin = req.header("Origin");
-    if (!origin) return callback(null, { origin: true, credentials: true });
+    if (!origin) return callback(null, { origin: false });
 
-    const normalized = origin.replace(/\/+$/, "");
-    const host = req.get("host");
-    const sameOrigin = host ? `${req.protocol}://${host}` : null;
+    const normalized = origin.trim().replace(/\/+$/, "");
+    const { allowedSet, isProd } = getAllowedCorsOrigins();
 
     if (
-      allowedOrigins.includes("*") ||
-      allowedOrigins.includes(normalized) ||
-      (sameOrigin && normalized === sameOrigin)
+      allowedSet.has(normalized) ||
+      (!isProd && isLoopbackSameOrigin(req, normalized))
     ) {
-      return callback(null, { origin: true, credentials: true });
+      return callback(null, {
+        origin: true,
+        credentials: true,
+        exposedHeaders: ["X-Request-Id"],
+      });
     }
     return callback(new Error("Not allowed by CORS"));
   })
@@ -254,10 +513,10 @@ const authLimiter = createRateLimiter({
   message: "Too many authentication attempts. Please try again later.",
   onLimitReached: (req, _key, info) => {
     sendCriticalAlert(
-      "rate_limit_burst",
+      "rate_limit_burst_auth",
       "Auth Rate Limit Burst Detected",
       {
-        route: req.originalUrl,
+        route: getSafeLogPath(req),
         count: info.count,
         max: info.max,
         requestId: req.requestId,
@@ -278,10 +537,10 @@ const chatLimiter = createRateLimiter({
   keyGenerator: (req) => `${req.ip}:${req.user?.userId || "anon"}`,
   onLimitReached: (req, _key, info) => {
     sendCriticalAlert(
-      "rate_limit_burst",
+      "rate_limit_burst_chat",
       "Chat Rate Limit Burst Detected",
       {
-        route: req.originalUrl,
+        route: getSafeLogPath(req),
         count: info.count,
         max: info.max,
         requestId: req.requestId,
@@ -316,7 +575,7 @@ async function checkPostgresReady(timeoutMs = 3000) {
   }
 }
 
-async function checkAiAgentReady(timeoutMs = 3000) {
+async function checkAiAgentReady(timeoutMs = 3000, requestId) {
   const start = Date.now();
   const baseUrl = (process.env.AI_AGENT_URL || "").replace(/\/+$/, "");
   if (!baseUrl) {
@@ -324,7 +583,10 @@ async function checkAiAgentReady(timeoutMs = 3000) {
   }
 
   try {
-    const resp = await axios.get(`${baseUrl}/health`, { timeout: timeoutMs });
+    const resp = await axios.get(`${baseUrl}/health`, {
+      headers: requestId ? { "X-Request-Id": requestId } : undefined,
+      timeout: timeoutMs,
+    });
     const pythonRssMb = resp.data?.python_rss_mb ?? null;
     if (typeof pythonRssMb === "number") {
       lastKnownPythonRssMb = pythonRssMb;
@@ -347,13 +609,15 @@ app.get("/api/health", (req, res) => res.json({ status: "ok" }));
 
 // Deep readiness probe (on-demand / pre-interview checks)
 app.get("/api/health/ready", async (req, res) => {
-  if (!hasValidHealthSecret(req)) {
+  const authResult = authorizeHealthRequest(req, res);
+  if (authResult === null) return;
+  if (!authResult) {
     return res.status(401).json({ error: "Unauthorized" });
   }
 
   const [postgres, aiAgent] = await Promise.all([
     checkPostgresReady(3000),
-    checkAiAgentReady(3000),
+    checkAiAgentReady(3000, req.requestId),
   ]);
 
   const memory = getMemoryStats();
@@ -398,18 +662,22 @@ app.get("/api/health/ready", async (req, res) => {
   return res.status(200).json(payload);
 });
 
-// Zero-dependency rolling metrics snapshot (protected by HEALTH_READY_SECRET when set)
+// Zero-dependency rolling metrics snapshot (protected by HEALTH_READY_SECRET)
 app.get("/api/metrics", (req, res) => {
-  if (!hasValidHealthSecret(req)) {
+  const authResult = authorizeHealthRequest(req, res);
+  if (authResult === null) return;
+  if (!authResult) {
     return res.status(401).json({ error: "Unauthorized" });
   }
 
   return res.json(buildMetricsPayload());
 });
 
-// Live SSE telemetry stream (protected by HEALTH_READY_SECRET when set)
+// Live SSE telemetry stream (protected by HEALTH_READY_SECRET)
 app.get("/api/telemetry/stream", (req, res) => {
-  if (!hasValidHealthSecret(req)) {
+  const authResult = authorizeHealthRequest(req, res);
+  if (authResult === null) return;
+  if (!authResult) {
     return res.status(401).json({ error: "Unauthorized" });
   }
 
@@ -481,10 +749,27 @@ app.post("/ops/logout", (_req, res) => {
 
 // Live Ops Telemetry Dashboard (protected by HEALTH_READY_SECRET cookie or header)
 app.get("/ops", (req, res) => {
-  if (!hasValidHealthSecret(req)) {
-    return res.status(401).send(buildOpsLoginHtml());
+  const authResult = authorizeHealthRequest(req, res);
+  if (authResult === null) return;
+  if (!authResult) {
+    const nonce = crypto.randomBytes(16).toString("base64");
+    res.setHeader(
+      "Content-Security-Policy",
+      [
+        "default-src 'none'",
+        `script-src 'nonce-${nonce}'`,
+        `style-src 'nonce-${nonce}'`,
+        "connect-src 'self'",
+        "img-src 'self' data:",
+        "frame-ancestors 'none'",
+        "base-uri 'none'",
+        "form-action 'self'",
+      ].join("; ")
+    );
+    return res.status(401).send(buildOpsLoginHtml(nonce));
   }
-  return res.sendFile(path.join(__dirname, "views", "ops.html"));
+  res.setHeader("Content-Security-Policy", OPS_DASHBOARD_CSP);
+  return res.sendFile(OPS_HTML_PATH);
 });
 
 app.use("/api/auth", authLimiter, authRoutes);
@@ -510,20 +795,21 @@ app.use((err, req, res, _next) => {
     return res.status(400).json({ error: "Invalid JSON payload." });
   }
 
+  const safeRoute = getSafeLogPath(req);
   logger.error("express_unhandled_error", {
     requestId: req.requestId,
-    route: req.originalUrl,
+    route: safeRoute,
     errorType: err?.name || "Error",
     message: err?.message || "Unknown error",
-    stack: err?.stack,
   });
+  writeStderrStack("express_unhandled_error", req.requestId, err?.stack);
 
   sendCriticalAlert(
-    "express_unhandled_error",
+    "express_route_error",
     "Unhandled Backend Exception",
     {
       requestId: req.requestId,
-      route: req.originalUrl,
+      route: safeRoute,
       errorType: err?.name || "Error",
       message: err?.message || "Unknown error",
     },
@@ -535,7 +821,10 @@ app.use((err, req, res, _next) => {
     }
   ).catch(() => {});
 
-  return res.status(500).json({ error: "Internal server error." });
+  return res.status(500).json({
+    error: "Internal server error.",
+    requestId: req.requestId,
+  });
 });
 
 function startResourceWatchdog() {
@@ -607,9 +896,15 @@ if (require.main === module) {
     logger.info("backend_started", { port: Number(PORT) || PORT });
   });
 
-  startResourceWatchdog();
+  const watchdogTimer = startResourceWatchdog();
+  let isShuttingDown = false;
 
   function shutdown(signal) {
+    if (isShuttingDown) {
+      return;
+    }
+    isShuttingDown = true;
+    clearInterval(watchdogTimer);
     logger.info("backend_shutdown_initiated", { signal });
     const forceTimer = setTimeout(() => {
       logger.warn("backend_shutdown_forced");
@@ -620,7 +915,15 @@ if (require.main === module) {
     }
 
     server.close(() => {
-      Promise.resolve(pool.end())
+      const drain =
+        typeof channelRoutes.drainQueue === "function"
+          ? channelRoutes.drainQueue(5000)
+          : Promise.resolve();
+      Promise.resolve(drain)
+        .catch((err) => {
+          logger.warn("channel_queue_drain_error", { message: err.message });
+        })
+        .then(() => pool.end())
         .catch((err) => {
           logger.warn("postgres_pool_end_error", { message: err.message });
         })
@@ -640,9 +943,10 @@ if (require.main === module) {
   process.on("unhandledRejection", (reason) => {
     const message = reason instanceof Error ? reason.message : String(reason);
     const stack = reason instanceof Error ? reason.stack : undefined;
-    logger.error("unhandled_rejection", { message, stack });
+    logger.error("unhandled_rejection", { message });
+    writeStderrStack("unhandled_rejection", undefined, stack);
     sendCriticalAlert(
-      "express_unhandled_error",
+      "express_unhandled_rejection",
       "Unhandled Promise Rejection",
       { errorType: "UnhandledRejection", message },
       { remediable: true, runbookHint: "Inspect unhandled promise rejection in backend logs." }
@@ -653,11 +957,11 @@ if (require.main === module) {
     logger.fatal("uncaught_exception", {
       errorType: err?.name || "Error",
       message: err?.message || String(err),
-      stack: err?.stack,
     });
+    writeStderrStack("uncaught_exception", undefined, err?.stack);
     await Promise.race([
       sendCriticalAlert(
-        "express_unhandled_error",
+        "express_uncaught_exception",
         "Uncaught Backend Exception",
         {
           errorType: err?.name || "Error",

@@ -4,93 +4,159 @@ const router = express.Router();
 const pool = require("../db");
 const bcrypt = require("bcryptjs");
 const jwt = require("jsonwebtoken");
+const { DateTime } = require("luxon");
 require("dotenv").config();
 const authMiddleware = require("../middleware/authMiddleware");
+const channelService = require("../services/channelService");
 const logger = require("../utils/logger");
 const { sendCriticalAlert } = require("../services/notifier");
+
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const MIN_PASSWORD_LEN = 8;
+const MAX_PASSWORD_LEN = 128;
+
+let dummyHashPromise = null;
+function getDummyHash() {
+  if (!dummyHashPromise) {
+    dummyHashPromise = bcrypt.hash(
+      "campus-copilot-dummy-constant-time-check",
+      10
+    );
+  }
+  return dummyHashPromise;
+}
+
+function isValidEmail(email) {
+  return (
+    typeof email === "string" &&
+    email.trim().length > 0 &&
+    email.trim().length <= 254 &&
+    EMAIL_RE.test(email.trim())
+  );
+}
+
+function normalizeEmail(email) {
+  return email.trim().toLowerCase();
+}
+
+async function safeRollback(client) {
+  try {
+    await client.query("ROLLBACK");
+    return null;
+  } catch (rollbackErr) {
+    return rollbackErr;
+  }
+}
 
 // =======================================================
 // REGISTER NEW USER
 // =======================================================
 router.post("/register", async (req, res) => {
-  if (process.env.ALLOW_PUBLIC_REGISTER === "false") {
+  if (process.env.ALLOW_PUBLIC_REGISTER !== "true") {
     return res.status(403).json({ error: "Public registration is disabled." });
   }
 
-  const { email, password, name, department, role, entry_date } = req.body;
+  const { email, password, name, department, role, entry_date } =
+    req.body && typeof req.body === "object" ? req.body : {};
 
-  // Basic validation
-  if (!email || !password || !name || !role) {
+  // Basic type & presence validation
+  if (
+    typeof email !== "string" ||
+    typeof password !== "string" ||
+    typeof name !== "string" ||
+    typeof role !== "string"
+  ) {
     return res
       .status(400)
       .json({ error: "Please provide email, password, name, and role." });
   }
-  if (role === "Student" && !entry_date) {
+
+  if (role !== "Student") {
+    return res
+      .status(403)
+      .json({ error: "Only Student self-registration is permitted." });
+  }
+
+  if (!isValidEmail(email)) {
+    return res.status(400).json({ error: "Please provide a valid email." });
+  }
+  if (password.length < MIN_PASSWORD_LEN || password.length > MAX_PASSWORD_LEN) {
+    return res.status(400).json({
+      error: `Password must be between ${MIN_PASSWORD_LEN} and ${MAX_PASSWORD_LEN} characters.`,
+    });
+  }
+  const trimmedName = name.trim();
+  if (trimmedName.length === 0 || trimmedName.length > 255) {
+    return res.status(400).json({ error: "Please provide a valid name." });
+  }
+  if (
+    department !== undefined &&
+    department !== null &&
+    (typeof department !== "string" || department.trim().length > 255)
+  ) {
+    return res.status(400).json({ error: "Invalid department value." });
+  }
+  if (
+    typeof entry_date !== "string" ||
+    !DATE_RE.test(entry_date) ||
+    !DateTime.fromISO(entry_date, { zone: "utc" }).isValid
+  ) {
     return res.status(400).json({
       error: "Please provide a valid entry_date (YYYY-MM-DD) for students.",
     });
   }
 
-  const client = await pool.connect();
-  try {
-    await client.query("BEGIN"); // Start transaction
+  const normalizedEmail = normalizeEmail(email);
+  const safeDepartment =
+    typeof department === "string" && department.trim().length > 0
+      ? department.trim()
+      : null;
 
-    // Hash password
+  const client = await pool.connect();
+  let rollbackErr = null;
+  try {
+    await client.query("BEGIN");
+
     const salt = await bcrypt.genSalt(10);
     const hashedPassword = await bcrypt.hash(password, salt);
 
-    // Get role_id from Roles table
     const roleResult = await client.query(
       "SELECT role_id FROM Roles WHERE role_name = $1",
-      [role]
+      ["Student"]
     );
     if (roleResult.rows.length === 0) {
-      await client.query("ROLLBACK");
+      rollbackErr = await safeRollback(client);
       return res.status(400).json({ error: "Invalid role specified." });
     }
 
     const roleId = roleResult.rows[0].role_id;
 
-    // Insert into Users table
     const userInsertQuery =
       "INSERT INTO Users (email, password_hash, role_id) VALUES ($1, $2, $3) RETURNING user_id";
     const userResult = await client.query(userInsertQuery, [
-      email,
+      normalizedEmail,
       hashedPassword,
       roleId,
     ]);
     const newUserId = userResult.rows[0].user_id;
 
-    // Insert into role-specific table
-    if (role === "Student") {
-      await client.query(
-        "INSERT INTO Students (user_id, name, department, entry_date) VALUES ($1, $2, $3, $4)",
-        [newUserId, name, department, entry_date]
-      );
-    } else if (role === "Professor") {
-      await client.query(
-        "INSERT INTO Professors (user_id, name, department) VALUES ($1, $2, $3)",
-        [newUserId, name, department]
-      );
-    } else {
-      await client.query("ROLLBACK");
-      return res
-        .status(400)
-        .json({ error: "Profile creation failed for the given role." });
-    }
+    await client.query(
+      "INSERT INTO Students (user_id, name, department, entry_date) VALUES ($1, $2, $3, $4)",
+      [newUserId, trimmedName, safeDepartment, entry_date]
+    );
 
-    await client.query("COMMIT"); // Commit transaction
+    await client.query("COMMIT");
     logger.info("auth_register_success", {
       requestId: req.requestId,
       userId: newUserId,
-      role,
+      role: "Student",
     });
-    res
+    return res
       .status(201)
-      .json({ message: `User registered successfully as a ${role}!` });
+      .json({ message: "User registered successfully as a Student!" });
   } catch (err) {
-    await client.query("ROLLBACK");
-    // Handle duplicate email error
+    rollbackErr = await safeRollback(client);
     if (err.code === "23505") {
       return res
         .status(400)
@@ -107,9 +173,9 @@ router.post("/register", async (req, res) => {
       { requestId: req.requestId, route: req.originalUrl, message: err.message },
       { remediable: false }
     ).catch(() => {});
-    res.status(500).send("Server error during registration");
+    return res.status(500).send("Server error during registration");
   } finally {
-    client.release();
+    client.release(rollbackErr || undefined);
   }
 });
 
@@ -117,12 +183,32 @@ router.post("/register", async (req, res) => {
 // USER LOGIN
 // =======================================================
 router.post("/login", async (req, res) => {
-  const { email, password } = req.body;
+  const { email, password } =
+    req.body && typeof req.body === "object" ? req.body : {};
+
+  if (
+    typeof email !== "string" ||
+    typeof password !== "string" ||
+    email.trim().length === 0 ||
+    password.length === 0 ||
+    password.length > MAX_PASSWORD_LEN
+  ) {
+    return res
+      .status(400)
+      .json({ error: "Please provide valid email and password." });
+  }
+
+  if (!process.env.JWT_SECRET) {
+    logger.error("auth_jwt_secret_missing", { requestId: req.requestId });
+    return res.status(503).json({ error: "Authentication is not configured." });
+  }
+
+  const normalizedEmail = normalizeEmail(email);
+
   try {
-    // Get user details with role and profile info
     const userResult = await pool.query(
       `SELECT
-        u.user_id, u.password_hash, u.is_active,
+        u.user_id, u.email, u.password_hash, u.is_active, u.token_version,
         r.role_name,
         s.student_id, s.entry_date,
         p.professor_id,
@@ -131,12 +217,12 @@ router.post("/login", async (req, res) => {
       JOIN Roles r ON u.role_id = r.role_id
       LEFT JOIN Students s ON u.user_id = s.user_id AND s.is_active = TRUE
       LEFT JOIN Professors p ON u.user_id = p.user_id AND p.is_active = TRUE
-      WHERE u.email = $1`,
-      [email]
+      WHERE LOWER(u.email) = LOWER($1)`,
+      [normalizedEmail]
     );
 
-    // Validate user existence
     if (userResult.rows.length === 0) {
+      await bcrypt.compare(password, await getDummyHash());
       logger.warn("auth_login_failed", {
         requestId: req.requestId,
         reason: "user_not_found",
@@ -145,16 +231,8 @@ router.post("/login", async (req, res) => {
     }
 
     const user = userResult.rows[0];
-    if (!user.is_active) {
-      logger.warn("auth_login_failed", {
-        requestId: req.requestId,
-        userId: user.user_id,
-        reason: "account_inactive",
-      });
-      return res.status(403).json({ error: "Account is inactive." });
-    }
 
-    // Compare passwords
+    // Verify password BEFORE checking is_active to prevent account-status oracle
     const isMatch = await bcrypt.compare(password, user.password_hash);
     if (!isMatch) {
       logger.warn("auth_login_failed", {
@@ -165,20 +243,29 @@ router.post("/login", async (req, res) => {
       return res.status(401).json({ error: "Invalid credentials" });
     }
 
-    // Prepare JWT payload
+    if (!user.is_active) {
+      logger.warn("auth_login_failed", {
+        requestId: req.requestId,
+        userId: user.user_id,
+        reason: "account_inactive",
+      });
+      return res.status(403).json({ error: "Account is inactive." });
+    }
+
     const payload = {
       userId: user.user_id,
       role: user.role_name,
       studentId: user.student_id,
       professorId: user.professor_id,
       name: user.name,
-      email: email,
+      email: user.email,
       entryDate: user.entry_date,
+      tokenVersion: Number(user.token_version ?? 0),
     };
 
-    // Sign token (expires in 3 hours)
     const token = jwt.sign(payload, process.env.JWT_SECRET, {
       expiresIn: "3h",
+      algorithm: "HS256",
     });
 
     logger.info("auth_login_success", {
@@ -187,7 +274,7 @@ router.post("/login", async (req, res) => {
       role: user.role_name,
     });
 
-    res.json({ token, user: payload });
+    return res.json({ token, user: payload });
   } catch (err) {
     logger.error("auth_login_db_error", {
       requestId: req.requestId,
@@ -200,7 +287,7 @@ router.post("/login", async (req, res) => {
       { requestId: req.requestId, route: req.originalUrl, message: err.message },
       { remediable: false }
     ).catch(() => {});
-    res.status(500).send("Server Error during login");
+    return res.status(500).send("Server Error during login");
   }
 });
 
@@ -208,51 +295,87 @@ router.post("/login", async (req, res) => {
 // Password Change Route
 // =======================================================
 router.post("/change-password", authMiddleware, async (req, res) => {
-  const { oldPassword, newPassword, confirmNewPassword } = req.body;
+  const { oldPassword, newPassword, confirmNewPassword } =
+    req.body && typeof req.body === "object" ? req.body : {};
   const userId = req.user.userId;
 
-  // Basic validation
+  if (
+    typeof oldPassword !== "string" ||
+    typeof newPassword !== "string" ||
+    typeof confirmNewPassword !== "string" ||
+    oldPassword.length === 0
+  ) {
+    return res.status(400).json({
+      error: "Please provide oldPassword, newPassword, and confirmNewPassword.",
+    });
+  }
   if (newPassword !== confirmNewPassword) {
     return res.status(400).json({ error: "New passwords do not match." });
   }
-  if (newPassword.length < 6) {
+  if (
+    newPassword.length < MIN_PASSWORD_LEN ||
+    newPassword.length > MAX_PASSWORD_LEN
+  ) {
+    return res.status(400).json({
+      error: `New password must be between ${MIN_PASSWORD_LEN} and ${MAX_PASSWORD_LEN} characters.`,
+    });
+  }
+  if (newPassword === oldPassword) {
     return res
       .status(400)
-      .json({ error: "New password must be at least 6 characters." });
+      .json({ error: "New password must be different from old password." });
   }
 
+  const client = await pool.connect();
+  let rollbackErr = null;
   try {
-    // Fetch stored password hash
-    const userResult = await pool.query(
-      "SELECT password_hash FROM Users WHERE user_id = $1",
+    await client.query("BEGIN");
+
+    const userResult = await client.query(
+      "SELECT password_hash FROM Users WHERE user_id = $1 FOR UPDATE",
       [userId]
     );
     if (userResult.rows.length === 0) {
+      rollbackErr = await safeRollback(client);
       return res.status(404).json({ error: "User not found." });
     }
 
     const storedHash = userResult.rows[0].password_hash;
     const isMatch = await bcrypt.compare(oldPassword, storedHash);
     if (!isMatch) {
+      rollbackErr = await safeRollback(client);
+      logger.warn("auth_change_password_failed", {
+        requestId: req.requestId,
+        userId,
+        reason: "invalid_old_password",
+      });
       return res.status(401).json({ error: "Incorrect old password." });
     }
 
-    // Hash and update new password
     const salt = await bcrypt.genSalt(10);
     const hashedNewPassword = await bcrypt.hash(newPassword, salt);
 
-    await pool.query("UPDATE Users SET password_hash = $1 WHERE user_id = $2", [
-      hashedNewPassword,
-      userId,
-    ]);
+    await client.query(
+      `UPDATE Users
+       SET password_hash = $1,
+           token_version = COALESCE(token_version, 0) + 1,
+           updated_at = NOW()
+       WHERE user_id = $2`,
+      [hashedNewPassword, userId]
+    );
+
+    await channelService.revokeAllUserChannelsAndTokens(userId, client);
+
+    await client.query("COMMIT");
 
     logger.info("auth_password_changed", {
       requestId: req.requestId,
       userId,
     });
 
-    res.json({ message: "Password updated successfully." });
+    return res.json({ message: "Password updated successfully." });
   } catch (err) {
+    rollbackErr = await safeRollback(client);
     logger.error("auth_change_password_db_error", {
       requestId: req.requestId,
       route: req.originalUrl,
@@ -265,9 +388,10 @@ router.post("/change-password", authMiddleware, async (req, res) => {
       { requestId: req.requestId, route: req.originalUrl, message: err.message },
       { remediable: false }
     ).catch(() => {});
-    res.status(500).send("Server error changing password");
+    return res.status(500).send("Server error changing password");
+  } finally {
+    client.release(rollbackErr || undefined);
   }
 });
 
-// Export router
 module.exports = router;

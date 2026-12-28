@@ -1,18 +1,21 @@
-import React, { useState } from "react";
+import React, { useState, useRef, useEffect } from "react";
 import axios from "axios";
-import { useNavigate } from "react-router-dom";
+import { useNavigate, useLocation } from "react-router-dom";
 import { motion, AnimatePresence } from "framer-motion";
 import {
   Lock,
   Mail,
   ArrowRight,
   ShieldCheck,
+  AlertTriangle,
   Orbit,
   CalendarClock,
   GraduationCap,
   Send,
 } from "lucide-react";
 import ThemeToggle from "./ThemeToggle";
+import { isTokenValid } from "../utils/auth";
+import { generateRequestId, formatErrorWithRef } from "../utils/http";
 
 const LoginPage = () => {
   const [email, setEmail] = useState("");
@@ -21,34 +24,144 @@ const LoginPage = () => {
   const [error, setError] = useState("");
   const [isLoading, setIsLoading] = useState(false);
   const navigate = useNavigate();
+  const location = useLocation();
+  const [sessionExpired, setSessionExpired] = useState(
+    Boolean(location.state?.sessionExpired)
+  );
+  const loginAbortRef = useRef(null);
+  const isSubmittingRef = useRef(false);
 
   const API_URL = process.env.REACT_APP_API_URL || "http://localhost:3001";
   const isStudent = role === "Student";
 
+  useEffect(() => {
+    if (location.state?.sessionExpired) {
+      setSessionExpired(true);
+    }
+  }, [location.state]);
+
+  useEffect(() => {
+    return () => {
+      loginAbortRef.current?.abort();
+    };
+  }, []);
+
   const handleLogin = async (e) => {
     e.preventDefault();
+    if (isSubmittingRef.current) return;
+    isSubmittingRef.current = true;
     setError("");
+    setSessionExpired(false);
     setIsLoading(true);
 
+    loginAbortRef.current?.abort();
+    const controller = new AbortController();
+    loginAbortRef.current = controller;
+    const requestId = generateRequestId();
+
     try {
-      const response = await axios.post(`${API_URL}/api/auth/login`, {
-        email,
-        password,
-      });
-      const { token, user } = response.data;
+      const response = await axios.post(
+        `${API_URL}/api/auth/login`,
+        {
+          email,
+          password,
+        },
+        {
+          headers: {
+            "X-Request-Id": requestId,
+          },
+          timeout: 15000,
+          signal: controller.signal,
+        }
+      );
+      if (controller.signal.aborted) return;
+
+      const { token, user } =
+        response.data && typeof response.data === "object" ? response.data : {};
+      if (
+        typeof token !== "string" ||
+        !isTokenValid(token) ||
+        !user ||
+        typeof user !== "object" ||
+        Array.isArray(user)
+      ) {
+        setError(
+          formatErrorWithRef(
+            "Received an invalid authentication response. Please try again.",
+            { response },
+            requestId
+          )
+        );
+        return;
+      }
+
       localStorage.setItem("token", token);
       localStorage.setItem("user", JSON.stringify(user));
-      navigate("/chat");
+      navigate("/chat", { replace: true });
     } catch (err) {
-      if (err.response?.status === 429) {
-        setError("Too many login attempts. Please wait a moment and try again.");
+      if (
+        axios.isCancel(err) ||
+        err?.code === "ERR_CANCELED" ||
+        controller.signal.aborted
+      ) {
+        return;
+      }
+      const status = err.response?.status;
+      if (
+        err?.code === "ECONNABORTED" ||
+        err?.code === "ETIMEDOUT" ||
+        /timeout/i.test(err?.message || "")
+      ) {
+        setError(
+          formatErrorWithRef(
+            "Login request timed out. Please check your connection and try again.",
+            err,
+            requestId
+          )
+        );
+      } else if (status === 429) {
+        setError(
+          formatErrorWithRef(
+            "Too many login attempts. Please wait a moment and try again.",
+            err,
+            requestId
+          )
+        );
+      } else if (status === 502) {
+        setError(
+          formatErrorWithRef(
+            "Bad gateway: the server returned an invalid response. Please try again.",
+            err,
+            requestId
+          )
+        );
+      } else if (status === 504) {
+        setError(
+          formatErrorWithRef(
+            "Gateway timeout: the server did not respond in time. Please try again.",
+            err,
+            requestId
+          )
+        );
       } else {
         setError(
-          err.response?.data?.error || "Invalid credentials. Please try again."
+          formatErrorWithRef(
+            err.response?.data?.error ||
+              err.response?.data?.msg ||
+              "Invalid credentials. Please try again.",
+            err,
+            requestId
+          )
         );
       }
     } finally {
-      setIsLoading(false);
+      if (loginAbortRef.current === controller) {
+        loginAbortRef.current = null;
+        isSubmittingRef.current = false;
+        if (!controller.signal.aborted) {
+          setIsLoading(false);
+        }
+      }
     }
   };
 
@@ -250,6 +363,17 @@ const LoginPage = () => {
             </div>
 
             <AnimatePresence>
+              {sessionExpired && !error && (
+                <motion.div
+                  initial={{ opacity: 0, y: -6 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  exit={{ opacity: 0 }}
+                  className="p-3 bg-amber-50 dark:bg-amber-500/10 border border-amber-200 dark:border-amber-500/20 text-amber-700 dark:text-amber-300 rounded-xl text-xs flex items-center gap-2"
+                >
+                  <AlertTriangle className="w-4 h-4 shrink-0" />
+                  <span>Your session expired. Please sign in again.</span>
+                </motion.div>
+              )}
               {error && (
                 <motion.div
                   initial={{ opacity: 0, y: -6 }}

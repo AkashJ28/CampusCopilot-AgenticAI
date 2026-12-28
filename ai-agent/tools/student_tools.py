@@ -1,70 +1,54 @@
 import json
+from typing import Optional
 from langchain.tools import tool
+from auth import parse_positive_int
 from tools.api_service import get_data
 
 
-@tool
-def get_student_schedule(student_id: int, day: str = None) -> str:
-    """
-    Use this tool to get a specific student's class schedule.
-    You must provide the student_id.
-    You can optionally filter by day of week (e.g., 'Monday').
-    """
-    print(f"--- Tool: get_student_schedule called for student_id: {student_id} ---")
-
-    endpoint = f"/api/students/{student_id}/schedule"
+def _fetch_student_schedule(student_id: int, day: Optional[str] = None) -> str:
+    sid = parse_positive_int(student_id)
+    if sid is None:
+        return "Error: Invalid student_id."
+    endpoint = f"/api/students/{sid}/schedule"
     params = {}
-    if day:
+    if day and isinstance(day, str) and day.strip():
         params["day"] = day.strip().capitalize()
-
     return get_data(endpoint, params)
 
 
-@tool
-def get_student_enrollments(student_id: int, semester_id: int = None) -> str:
-    """
-    Gets a list of all courses a student is enrolled in, including credits, grade_point, and semester name.
-    You must provide the student_id.
-    You can optionally filter by a specific semester_id.
-    """
-    print(f"--- Tool: get_student_enrollments called for student_id: {student_id} ---")
-
-    endpoint = f"/api/students/{student_id}/enrollments"
+def _fetch_student_enrollments(student_id: int, semester_id: Optional[int] = None) -> str:
+    sid = parse_positive_int(student_id)
+    if sid is None:
+        return "Error: Invalid student_id."
+    endpoint = f"/api/students/{sid}/enrollments"
     params = {}
-    if semester_id:
-        params["semester_id"] = semester_id
-
+    if semester_id is not None:
+        sem_id = parse_positive_int(semester_id)
+        if sem_id is None:
+            return "Error: Invalid semester_id."
+        params["semester_id"] = sem_id
     return get_data(endpoint, params)
 
 
-@tool
-def get_student_placements(student_id: int) -> str:
-    """
-    Gets the student's existing job placement applications and offers (company, status, CTC).
-    Use check_job_eligibility if the student asks which companies they are eligible to apply for.
-    You must provide the student_id.
-    """
-    print(f"--- Tool: get_student_placements called for student_id: {student_id} ---")
-
-    endpoint = f"/api/students/{student_id}/placements"
+def _fetch_student_placements(student_id: int) -> str:
+    sid = parse_positive_int(student_id)
+    if sid is None:
+        return "Error: Invalid student_id."
+    endpoint = f"/api/students/{sid}/placements"
     return get_data(endpoint)
 
 
-@tool
-def get_student_performance(student_id: int) -> str:
-    """
-    Gets the student's academic performance including CGPA, cleared_credits, total_credits,
-    and completed/enrolled courses with credits and grade points.
-    You must provide the student_id.
-    """
-    print(f"--- Tool: get_student_performance called for student_id: {student_id} ---")
+def _fetch_student_performance(student_id: int) -> str:
+    sid = parse_positive_int(student_id)
+    if sid is None:
+        return "Error: Invalid student_id."
 
-    profile_endpoint = f"/api/students/{student_id}"
+    profile_endpoint = f"/api/students/{sid}"
     profile_data = get_data(profile_endpoint)
     if profile_data.startswith("Error"):
         return profile_data
 
-    enrollments_endpoint = f"/api/students/{student_id}/enrollments"
+    enrollments_endpoint = f"/api/students/{sid}/enrollments"
     completed_data = get_data(enrollments_endpoint, params={"status": "Completed"})
 
     try:
@@ -95,6 +79,54 @@ def get_student_performance(student_id: int) -> str:
     })
 
 
+def _fetch_job_eligibility(student_id: int) -> str:
+    sid = parse_positive_int(student_id)
+    if sid is None:
+        return "Error: Invalid student_id."
+    endpoint = f"/api/placements/eligibility/{sid}"
+    return get_data(endpoint)
+
+
+@tool
+def get_student_schedule(student_id: int, day: str = None) -> str:
+    """
+    Use this tool to get a specific student's class schedule.
+    You must provide the student_id.
+    You can optionally filter by day of week (e.g., 'Monday').
+    """
+    return _fetch_student_schedule(student_id, day=day)
+
+
+@tool
+def get_student_enrollments(student_id: int, semester_id: int = None) -> str:
+    """
+    Gets a list of all courses a student is enrolled in, including credits, grade_point, and semester name.
+    You must provide the student_id.
+    You can optionally filter by a specific semester_id.
+    """
+    return _fetch_student_enrollments(student_id, semester_id=semester_id)
+
+
+@tool
+def get_student_placements(student_id: int) -> str:
+    """
+    Gets the student's existing job placement applications and offers (company, status, CTC).
+    Use check_job_eligibility if the student asks which companies they are eligible to apply for.
+    You must provide the student_id.
+    """
+    return _fetch_student_placements(student_id)
+
+
+@tool
+def get_student_performance(student_id: int) -> str:
+    """
+    Gets the student's academic performance including CGPA, cleared_credits, total_credits,
+    and completed/enrolled courses with credits and grade points.
+    You must provide the student_id.
+    """
+    return _fetch_student_performance(student_id)
+
+
 @tool
 def check_job_eligibility(student_id: int) -> str:
     """
@@ -102,7 +134,4 @@ def check_job_eligibility(student_id: int) -> str:
     and recruiter minimum GPA criteria.
     You must provide the student_id.
     """
-    print(f"--- Tool: check_job_eligibility called for student_id: {student_id} ---")
-
-    endpoint = f"/api/placements/eligibility/{student_id}"
-    return get_data(endpoint)
+    return _fetch_job_eligibility(student_id)

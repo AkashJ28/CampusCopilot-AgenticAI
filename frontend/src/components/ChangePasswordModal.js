@@ -1,6 +1,9 @@
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useRef } from "react";
 import axios from "axios";
+import { useNavigate } from "react-router-dom";
 import { X, Lock, CheckCircle2, AlertCircle } from "lucide-react";
+import { isTokenValid, clearStoredAuth } from "../utils/auth";
+import { generateRequestId, formatErrorWithRef } from "../utils/http";
 
 const ChangePasswordModal = ({ onClose }) => {
   const [oldPassword, setOldPassword] = useState("");
@@ -9,6 +12,9 @@ const ChangePasswordModal = ({ onClose }) => {
   const [message, setMessage] = useState("");
   const [isError, setIsError] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
+  const navigate = useNavigate();
+  const abortRef = useRef(null);
+  const isSubmittingRef = useRef(false);
 
   useEffect(() => {
     const onKeyDown = (e) => {
@@ -18,21 +24,41 @@ const ChangePasswordModal = ({ onClose }) => {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [onClose]);
 
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort();
+    };
+  }, []);
+
   const handleSubmit = async (e) => {
     e.preventDefault();
-    setIsLoading(true);
+    if (isSubmittingRef.current) return;
+
     setIsError(false);
     setMessage("");
 
     if (newPassword !== confirmNewPassword) {
       setMessage("New passwords do not match.");
       setIsError(true);
-      setIsLoading(false);
       return;
     }
 
+    const token = localStorage.getItem("token");
+    if (!isTokenValid(token)) {
+      clearStoredAuth();
+      onClose();
+      navigate("/login", { replace: true, state: { sessionExpired: true } });
+      return;
+    }
+
+    isSubmittingRef.current = true;
+    setIsLoading(true);
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const requestId = generateRequestId();
+
     try {
-      const token = localStorage.getItem("token");
       const API_URL = process.env.REACT_APP_API_URL || "http://localhost:3001";
 
       const response = await axios.post(
@@ -45,9 +71,14 @@ const ChangePasswordModal = ({ onClose }) => {
         {
           headers: {
             Authorization: `Bearer ${token}`,
+            "X-Request-Id": requestId,
           },
+          timeout: 15000,
+          signal: controller.signal,
         }
       );
+
+      if (controller.signal.aborted) return;
 
       setMessage(response.data.message || "Password changed successfully!");
       setIsError(false);
@@ -55,12 +86,94 @@ const ChangePasswordModal = ({ onClose }) => {
       setNewPassword("");
       setConfirmNewPassword("");
     } catch (err) {
-      const errorMsg =
-        err.response?.data?.error || "An unknown error occurred.";
-      setMessage(errorMsg);
-      setIsError(true);
+      if (
+        axios.isCancel(err) ||
+        err?.code === "ERR_CANCELED" ||
+        controller.signal.aborted
+      ) {
+        return;
+      }
+      const status = err.response?.status;
+      const data = err.response?.data;
+      const serverMsg = data?.error || data?.msg;
+
+      if (status === 401) {
+        const isPasswordMismatch = /old password|current password/i.test(
+          serverMsg || ""
+        );
+        const isSessionFailure =
+          !isPasswordMismatch &&
+          (Boolean(data?.msg && !data?.error) ||
+            /token|session|expired|authorization|unauthorized/i.test(
+              serverMsg || ""
+            ));
+        if (isSessionFailure) {
+          clearStoredAuth();
+          onClose();
+          navigate("/login", {
+            replace: true,
+            state: { sessionExpired: true },
+          });
+          return;
+        }
+        setMessage(
+          formatErrorWithRef(
+            serverMsg ||
+              "Authentication failed. Please check your current password.",
+            err,
+            requestId
+          )
+        );
+        setIsError(true);
+      } else if (
+        err?.code === "ECONNABORTED" ||
+        err?.code === "ETIMEDOUT" ||
+        /timeout/i.test(err?.message || "")
+      ) {
+        setMessage(
+          formatErrorWithRef(
+            "Password update request timed out. Please try again.",
+            err,
+            requestId
+          )
+        );
+        setIsError(true);
+      } else if (status === 502) {
+        setMessage(
+          formatErrorWithRef(
+            "Bad gateway: could not reach the authentication service. Please try again.",
+            err,
+            requestId
+          )
+        );
+        setIsError(true);
+      } else if (status === 504) {
+        setMessage(
+          formatErrorWithRef(
+            "Gateway timeout: the server did not respond in time. Please try again.",
+            err,
+            requestId
+          )
+        );
+        setIsError(true);
+      } else {
+        setMessage(
+          formatErrorWithRef(
+            serverMsg || "Could not update password. Please try again.",
+            err,
+            requestId
+          )
+        );
+        setIsError(true);
+      }
     } finally {
-      setIsLoading(false);
+      if (abortRef.current === controller) {
+        abortRef.current = null;
+        isSubmittingRef.current = false;
+        if (!controller.signal.aborted) {
+          setIsLoading(false);
+        }
+      }
     }
   };
 

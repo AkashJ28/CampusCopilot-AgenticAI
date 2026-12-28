@@ -15,22 +15,18 @@ ADD COLUMN IF NOT EXISTS min_gpa_required DECIMAL(3,2);
 -- TASK 2: INTELLIGENT DATA POPULATION
 -- =========================================================================
 
--- Semesters Update
--- Evaluates sequentially: Max end date becomes Active. If in the past, it's 
--- Completed. Any remaining fall into Upcoming.
+-- Semesters Update (safe idempotent backfill; matches migrations/001_research_columns.sql)
+-- Prefer running `node backend/migrations/run_migrations.js` for deploy-time migrations.
 UPDATE Semesters
 SET status = CASE
-    WHEN end_date = (SELECT MAX(end_date) FROM Semesters) THEN 'Active'
     WHEN end_date < CURRENT_DATE THEN 'Completed'
+    WHEN CURRENT_DATE BETWEEN start_date AND end_date THEN 'Active'
     ELSE 'Upcoming'
-END;
+END
+WHERE status IS NULL;
 
--- Enrollments Update
--- Assign a random grade_point between 7.5 and 10.0 for existing rows
--- random() generates a float between 0.0 and 1.0. Mapped to 7.5 - 10.0.
-UPDATE Enrollments
-SET grade_point = ROUND(CAST(7.5 + random() * 2.5 AS numeric), 2)
-WHERE grade_point IS NULL;
+-- NOTE: Random grade_point fabrication intentionally removed so real NULL grades
+-- are never overwritten with synthetic values.
 
 -- Recruiters Update
 -- Assign a variety of values (6.5, 7.5, 8.5) based on modulo arithmetic for distribution

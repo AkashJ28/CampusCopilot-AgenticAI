@@ -4,11 +4,28 @@ const logger = require("../utils/logger");
 
 const ONE_HOUR_MS = 60 * 60 * 1000;
 const DISCORD_MAX_CHARS = 1950;
+const MAX_ACTIVE_ALERTS = 100;
+const ACTIVE_ALERT_TTL_MS = 24 * 60 * 60 * 1000;
 
 const lastSentAt = new Map();
 const suppressedCounts = new Map();
 const activeAlerts = new Map();
 const remediationTimestamps = [];
+
+function pruneActiveAlerts(now = Date.now()) {
+  const cutoff = now - ACTIVE_ALERT_TTL_MS;
+  for (const [key, entry] of activeAlerts.entries()) {
+    const ts = entry.updatedAt ?? entry.createdAt ?? 0;
+    if (ts <= cutoff) {
+      activeAlerts.delete(key);
+    }
+  }
+  while (activeAlerts.size > MAX_ACTIVE_ALERTS) {
+    const oldestKey = activeAlerts.keys().next().value;
+    if (oldestKey === undefined) break;
+    activeAlerts.delete(oldestKey);
+  }
+}
 
 function getDefaultCooldownMs() {
   const minutes = Number(process.env.ALERT_COOLDOWN_MINUTES);
@@ -162,43 +179,52 @@ async function dispatchWebhooks(envelope) {
   }
 
   const remediationUrl = process.env.REMEDIATION_WEBHOOK_URL;
-  if (remediationUrl && envelope.remediable === true) {
-    const now = Date.now();
-    if (!canDispatchRemediation(now)) {
-      logger.warn("remediation_webhook_rate_capped", {
+  if (
+    remediationUrl &&
+    envelope.status === "firing" &&
+    envelope.remediable === true
+  ) {
+    const remediationSecret = process.env.REMEDIATION_WEBHOOK_SECRET;
+    if (!remediationSecret) {
+      logger.error("remediation_webhook_unsigned_blocked", {
         alertKey: envelope.alertKey,
         incidentId: envelope.incidentId,
-        maxPerHour: getRemediationMaxPerHour(),
       });
     } else {
-      remediationTimestamps.push(now);
-      const rawBody = JSON.stringify(envelope);
-      const timestamp = String(Math.floor(now / 1000));
-      const headers = {
-        "Content-Type": "application/json",
-        "X-Incident-Timestamp": timestamp,
-      };
-
-      if (process.env.REMEDIATION_WEBHOOK_SECRET) {
+      const now = Date.now();
+      if (!canDispatchRemediation(now)) {
+        logger.warn("remediation_webhook_rate_capped", {
+          alertKey: envelope.alertKey,
+          incidentId: envelope.incidentId,
+          maxPerHour: getRemediationMaxPerHour(),
+        });
+      } else {
+        remediationTimestamps.push(now);
+        const rawBody = JSON.stringify(envelope);
+        const timestamp = String(Math.floor(now / 1000));
         const signedPayload = `${timestamp}.${rawBody}`;
         const signature = crypto
-          .createHmac("sha256", process.env.REMEDIATION_WEBHOOK_SECRET)
+          .createHmac("sha256", remediationSecret)
           .update(signedPayload)
           .digest("hex");
-        headers["X-Incident-Signature"] = `sha256=${signature}`;
-      }
+        const headers = {
+          "Content-Type": "application/json",
+          "X-Incident-Timestamp": timestamp,
+          "X-Incident-Signature": `sha256=${signature}`,
+        };
 
-      deliveries.push(
-        axios
-          .post(remediationUrl, rawBody, { headers, timeout: 5000 })
-          .catch((err) => {
-            logger.warn("remediation_webhook_delivery_failed", {
-              alertKey: envelope.alertKey,
-              incidentId: envelope.incidentId,
-              message: err.message,
-            });
-          })
-      );
+        deliveries.push(
+          axios
+            .post(remediationUrl, rawBody, { headers, timeout: 5000 })
+            .catch((err) => {
+              logger.warn("remediation_webhook_delivery_failed", {
+                alertKey: envelope.alertKey,
+                incidentId: envelope.incidentId,
+                message: err.message,
+              });
+            })
+        );
+      }
     }
   }
 
@@ -228,17 +254,25 @@ async function sendCriticalAlert(alertKey, title, details = {}, options = {}) {
   suppressedCounts.set(alertKey, 0);
   lastSentAt.set(alertKey, now);
 
+  pruneActiveAlerts(now);
   const existing = activeAlerts.get(alertKey);
+  const randSuffix = crypto.randomBytes(3).toString("hex");
   const incidentId =
     existing?.incidentId ||
-    `inc_${Math.floor(now / 1000)}_${alertKey}`;
+    `inc_${Math.floor(now / 1000)}_${alertKey}_${randSuffix}`;
 
+  if (existing) {
+    activeAlerts.delete(alertKey);
+  }
   activeAlerts.set(alertKey, {
     incidentId,
     severity,
     remediable: Boolean(remediable),
     title,
+    createdAt: existing?.createdAt || now,
+    updatedAt: now,
   });
+  pruneActiveAlerts(now);
 
   const envelope = buildEnvelope({
     incidentId,
@@ -269,7 +303,7 @@ async function resolveAlert(alertKey, title, details = {}) {
   }
 
   activeAlerts.delete(alertKey);
-  lastSentAt.delete(alertKey);
+  // Keep lastSentAt intact so rapid resolve + refire cannot bypass cooldown
   suppressedCounts.delete(alertKey);
 
   const envelope = buildEnvelope({
@@ -290,6 +324,7 @@ async function resolveAlert(alertKey, title, details = {}) {
 }
 
 function getActiveAlerts() {
+  pruneActiveAlerts();
   return Array.from(activeAlerts.entries()).map(([alertKey, info]) => ({
     alertKey,
     ...info,
@@ -304,6 +339,8 @@ function _resetStateForTests() {
 }
 
 module.exports = {
+  MAX_ACTIVE_ALERTS,
+  ACTIVE_ALERT_TTL_MS,
   sendCriticalAlert,
   resolveAlert,
   buildEnvelope,
